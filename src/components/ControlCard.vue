@@ -27,8 +27,9 @@ const QUICK_TEST_COMMAND = 'test.battery.start.quick'
 const FULL_TEST_COMMAND = 'test.battery.start'
 const STOP_TEST_COMMAND = 'test.battery.stop'
 const COMMON_COMMANDS = [BEEPER_COMMAND, QUICK_TEST_COMMAND, FULL_TEST_COMMAND, STOP_TEST_COMMAND]
-/** 命令执行后等待 UPS / NUT 更新状态的时长 */
-const REFRESH_DELAY_MS = 500
+/** 命令执行后轮询 UPS 状态的参数（部分 UPS 更新状态较慢） */
+const REFRESH_TIMEOUT_MS = 4000
+const REFRESH_INTERVAL_MS = 400
 
 const upsStore = useUPSStore()
 const { state: confirmState, confirm: askConfirm, settle: settleConfirm } = useConfirm()
@@ -149,9 +150,25 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => window.setTimeout(resolve, ms))
 }
 
-async function refreshStatusAfterCommand(): Promise<void> {
-  await sleep(REFRESH_DELAY_MS)
-  await upsStore.fetchStatus(upsName.value)
+/** 命令执行后轮询状态，直到检测到变化或超时（部分 UPS 状态更新有延迟） */
+async function refreshStatusAfterCommand(
+  commandName: string,
+  before: ControlSnapshot | null
+): Promise<void> {
+  const stateCommands = [BEEPER_COMMAND, QUICK_TEST_COMMAND, FULL_TEST_COMMAND, STOP_TEST_COMMAND]
+  if (!stateCommands.includes(commandName)) {
+    await sleep(800)
+    await upsStore.fetchStatus(upsName.value)
+    return
+  }
+  const deadline = Date.now() + REFRESH_TIMEOUT_MS
+  for (;;) {
+    await sleep(REFRESH_INTERVAL_MS)
+    await upsStore.fetchStatus(upsName.value)
+    const current = takeSnapshot(upsStore.status)
+    if (before && describeStatusChanges(before, current).length > 0) return
+    if (Date.now() >= deadline) return
+  }
 }
 
 function changesExcept(changes: string[], prefix: string): string[] {
@@ -331,9 +348,9 @@ async function executeCommand(
     message.value = {
       type: 'info',
       title: `${label}：已发送，正在刷新状态…`,
-      lines: [`等待约 ${REFRESH_DELAY_MS} 毫秒后读取 UPS 最新状态。`]
+      lines: ['正在读取 UPS 最新状态（部分设备更新较慢，最多约 4 秒）…']
     }
-    await refreshStatusAfterCommand()
+    await refreshStatusAfterCommand(commandName, before)
     const after = takeSnapshot(upsStore.status)
     const refreshError = upsStore.error
     const feedback = buildCommandFeedback(
@@ -398,7 +415,7 @@ async function runExtraCommand(command: CommandView): Promise<void> {
   let confirmOptions: ConfirmDialogOptions | undefined
   if (command.danger) {
     const details = [`命令：${command.name}`]
-    if (command.rawDescription) details.push(`原始说明：${command.rawDescription}`)
+    if (command.showRawDescription) details.push(`原始说明（未翻译）：${command.rawDescription}`)
     confirmOptions = {
       title: `执行危险命令：${command.title}`,
       message: command.dangerNote || '该命令可能中断 UPS 输出供电或影响所连设备。',
@@ -652,11 +669,8 @@ async function runExtraCommand(command: CommandView): Promise<void> {
                       </span>
                     </div>
                     <p class="mt-1 text-xs leading-relaxed text-gray-400">{{ command.description }}</p>
-                    <p
-                      v-if="command.rawDescription && command.rawDescription !== command.title"
-                      class="mt-0.5 text-[11px] text-gray-500"
-                    >
-                      原始说明：{{ command.rawDescription }}
+                    <p v-if="command.showRawDescription" class="mt-0.5 text-[11px] text-gray-500">
+                      原始说明（未翻译）：{{ command.rawDescription }}
                     </p>
                   </div>
 

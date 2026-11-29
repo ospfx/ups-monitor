@@ -152,7 +152,7 @@ export function beeperToggleHint(state: BeeperState): string {
 /* 命令中文化、分类与风险评估                                            */
 /* ------------------------------------------------------------------ */
 
-export type CommandCategory = 'test' | 'power' | 'beeper' | 'other'
+export type CommandCategory = 'test' | 'power' | 'beeper' | 'maintenance' | 'other'
 
 export interface CommandCategoryMeta {
   key: CommandCategory
@@ -165,6 +165,7 @@ export const COMMAND_CATEGORIES: ReadonlyArray<CommandCategoryMeta> = [
   { key: 'test', title: '测试与校准', icon: '🧪', hint: '测试与校准类命令，可能影响电池或设备状态。' },
   { key: 'power', title: '供电与输出', icon: '⚡', hint: '供电与输出类命令，可能中断 UPS 输出。' },
   { key: 'beeper', title: '蜂鸣器与面板', icon: '🔔', hint: '蜂鸣器与面板类命令，影响提示音或指示灯。' },
+  { key: 'maintenance', title: '驱动维护', icon: '🛠️', hint: '驱动维护类命令，可能短暂中断监控。' },
   { key: 'other', title: '其他命令', icon: '⚙️', hint: 'UPS 厂商提供的其他命令。' }
 ]
 
@@ -203,7 +204,16 @@ const KNOWN_COMMANDS: Record<string, KnownCommand> = {
   'shutdown.stayoff': { title: '关闭输出并保持关闭', description: '切断 UPS 输出且不再自动恢复，需要手动开启。' },
   'shutdown.reboot': { title: '重启 UPS 输出', description: '切断输出后重新接通，所连设备会重启。' },
   'shutdown.reboot.graceful': { title: '优雅重启 UPS 输出', description: '通知设备关机后再重启输出，对设备更安全。' },
-  'driver.killpower': { title: '强制切断 UPS 输出', description: '在驱动层强制关闭输出，通常需要手动恢复。' }
+  'driver.killpower': { title: '强制切断 UPS 输出', description: '在驱动层强制关闭输出，通常需要手动恢复。' },
+  'driver.reload': { title: '重载驱动配置', description: '重新读取驱动配置，可能短暂中断监控。', caution: true },
+  'driver.reload-or-error': { title: '重载驱动（出错返回）', description: '重载驱动配置，无法热应用时返回错误。', caution: true },
+  'driver.reload-or-exit': { title: '重载驱动（不可用则退出）', description: '重载驱动配置，无法热应用时退出驱动以便重启。', caution: true },
+  'shutdown.stop': { title: '取消关机', description: '取消正在进行的关机流程，UPS 保持当前输出。' },
+  'shutdown.default': { title: '执行默认关机序列', description: '按驱动默认流程关闭 UPS 输出。' },
+  'bypass.start': { title: '进入旁路模式', description: '市电直通负载，暂时失去 UPS 保护。' },
+  'bypass.stop': { title: '退出旁路模式', description: '切回 UPS 逆变供电。', caution: true },
+  'load.on': { title: '开启负载输出', description: '接通 UPS 输出供电（需 UPS 支持）。', caution: true },
+  'load.on.delay': { title: '延时开启负载输出', description: '在设定延时后接通 UPS 输出供电。', caution: true }
 }
 
 function outletKnownCommand(name: string): KnownCommand | null {
@@ -255,6 +265,7 @@ export interface CommandView {
   title: string
   description: string
   rawDescription: string
+  showRawDescription: boolean
   category: CommandCategory
   categoryTitle: string
   categoryIcon: string
@@ -269,6 +280,7 @@ export interface CommandView {
 export function commandCategoryOf(name: string): CommandCategory {
   const lower = name.trim().toLowerCase()
   if (lower.startsWith('test.') || lower.startsWith('calibrate.')) return 'test'
+  if (lower.startsWith('driver.')) return lower.includes('killpower') ? 'power' : 'maintenance'
   if (
     lower.startsWith('shutdown.') ||
     lower.startsWith('load.') ||
@@ -283,19 +295,41 @@ export function commandCategoryOf(name: string): CommandCategory {
 }
 
 export function categoryMetaOf(category: CommandCategory): CommandCategoryMeta {
-  return COMMAND_CATEGORIES.find((item) => item.key === category) ?? COMMAND_CATEGORIES[3]
+  return (
+    COMMAND_CATEGORIES.find((item) => item.key === category) ??
+    COMMAND_CATEGORIES.find((item) => item.key === 'other')!
+  )
 }
 
 /** 危险命令：可能直接造成输出断电或设备关机 */
 export function isDangerousCommand(name: string): boolean {
   const lower = name.trim().toLowerCase()
   if (!lower) return false
-  if (lower.startsWith('beeper.') || lower.startsWith('test.battery.')) return false
+  if (lower.startsWith('beeper.') || lower.startsWith('test.') || lower.startsWith('calibrate.')) return false
+  if (lower === 'shutdown.stop' || lower === 'shutdown.cancel') return false
+  if (lower.startsWith('driver.reload')) return false
+  if (lower.startsWith('bypass.stop')) return false
+  if (lower === 'load.on' || lower.startsWith('load.on.')) return false
   if (lower.includes('killpower')) return true
-  if (lower.startsWith('shutdown.')) return true
+  if (lower.startsWith('shutdown.')) return !/^shutdown\.reboot/.test(lower)
   if (lower === 'load.off' || lower.startsWith('load.off.')) return true
   if (/^outlet\.\d+\./.test(lower) && /(off|shutdown)/.test(lower)) return true
   if (lower.includes('.shutdown.') || lower.endsWith('.shutdown')) return true
+  return lower.startsWith('bypass.start')
+}
+
+/** 谨慎命令：可能中断监控或短暂影响输出，但不直接造成设备断电 */
+export function isCautionCommand(name: string): boolean {
+  const lower = name.trim().toLowerCase()
+  if (!lower) return false
+  if (/^shutdown\.reboot/.test(lower)) return true
+  if (/^load\.on/.test(lower)) return true
+  if (/^bypass\.stop/.test(lower)) return true
+  if (/^calibrate\./.test(lower)) return true
+  if (/^driver\.reload/.test(lower)) return true
+  if (/^test\.battery\.start(\.deep)?$/.test(lower)) return true
+  if (/^test\.failure\.start$/.test(lower)) return true
+  if (/^outlet\.\d+\.(load\.)?on$/.test(lower)) return true
   return false
 }
 
@@ -322,12 +356,13 @@ export function commandViewOf(command: UPSCommand): CommandView {
   const category = commandCategoryOf(command.name)
   const categoryMeta = categoryMetaOf(category)
   const danger = isDangerousCommand(command.name)
-  const caution = !danger && Boolean(known?.caution)
+  const caution = !danger && Boolean(known?.caution || isCautionCommand(command.name))
   const rawDescription = (command.description || '').trim()
   const translated = translatedDescription(rawDescription)
 
   let title: string
   let description: string
+  let showRawDescription = false
 
   if (known) {
     title = known.title
@@ -337,7 +372,8 @@ export function commandViewOf(command: UPSCommand): CommandView {
     description = `${categoryMeta.hint} 该命令由 UPS 厂商提供。`
   } else if (rawDescription) {
     title = command.name
-    description = `${categoryMeta.hint} 原始说明：${rawDescription}`
+    description = `${categoryMeta.hint} 该命令暂无中文说明。`
+    showRawDescription = true
   } else {
     title = command.name
     description = `${categoryMeta.hint} 该命令没有提供说明。`
@@ -356,6 +392,7 @@ export function commandViewOf(command: UPSCommand): CommandView {
     title,
     description,
     rawDescription,
+    showRawDescription,
     category,
     categoryTitle: categoryMeta.title,
     categoryIcon: categoryMeta.icon,
