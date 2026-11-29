@@ -20,11 +20,18 @@
 路由器上需要有一个可用的 NUT 服务端，并且 `upsc <名称>` 能读到数据：
 
 ```sh
-apk add nut-server nut-upsc nut-driver-usbhid-ups   # 24.10 及更早用 opkg install
+# ImmortalWrt / OpenWrt SNAPSHOT (apk)
+apk add nut-server nut-upsc nut-upscmd nut-driver-blazer_usb
+
+# OpenWrt / ImmortalWrt 24.10 及更早 (opkg)
+opkg install nut-server nut-upsc nut-upscmd nut-driver-blazer_usb
+
 upsc ups
 ```
 
-`upsc` 没有输出时，先按 [NUT 文档](https://networkupstools.org/docs/user-manual.chunked/index.html) 或 `luci-app-nut` 的界面配置 `/etc/config/nut_server`、`/etc/nut/ups.conf`。
+本项目的默认配置针对 INNO TECH USB to Serial（USB ID `0665:5161`，Megatec/Q1 协议），使用 `blazer_usb` 驱动（`nut-driver-blazer_usb`）；HID 类 UPS 通常使用 `usbhid-ups`（`nut-driver-usbhid-ups`）。驱动二进制由 `nut-driver-*` 包安装（ImmortalWrt 25.12 为 `/lib/nut/`，上游 SDK 为 `/usr/libexec/nut/`），由 `nut-server` 的 init 脚本调用，本项目不硬编码该路径。
+
+`upsc` 没有输出时，先按 [NUT 文档](https://networkupstools.org/docs/user-manual.chunked/index.html) 或 `luci-app-nut` 的界面配置 `/etc/config/nut_server`。
 
 ### 从 Release 安装
 
@@ -38,9 +45,12 @@ upsc ups
 包管理器会从软件源自动补齐依赖：
 
 - `luci-base`：LuCI 本体（提供菜单和页面框架）
+- `nut-server`：NUT 服务端（`upsd`，提供 UCI 配置和 init 脚本）
 - `nut-upsc`：提供 `upsc` 命令（同时会带上 `nut`、`nut-common`）
+- `nut-upscmd`：提供 `upscmd`（面板里的 UPS 即时命令）
+- `nut-driver-blazer_usb`：默认配置使用的驱动（Megatec/Q1 USB）
 
-离线安装时需要先手动安装这两个依赖。
+离线安装时需要先手动安装这些依赖。
 
 ### 访问
 
@@ -51,7 +61,19 @@ upsc ups
 
 ## 配置
 
-本包不写任何配置文件，只读取 NUT 的实时变量。常用变量：
+本包安装一份与 stock `nut-server` 兼容的默认 UCI 配置，并复用 `nut-server` 的配置生成机制：
+
+| 文件 | 说明 |
+|------|------|
+| `/etc/config/nut_server` | 默认 `config driver 'ups'`（`blazer_usb`/`auto`，`0665:5161`）、`config upsd 'upsd'`（`runas 'nut'`）、`config listen_address 'listen'`（`127.0.0.1:3493`）以及用户 `admin`/`monuser` |
+| `/var/etc/nut/ups.conf`、`upsd.conf`、`upsd.users` | 由 stock `nut-server` init 脚本（以及 `/usr/lib/nut/uci-to-nut.sh` 兜底）从 UCI 生成，每次启动/重启都会重新生成 |
+| `/etc/hotplug.d/usb/20-nut-ups` | 授予 `nut` 用户对 USB UPS 设备节点（`/dev/bus/usb/...`、`/dev/hidraw*`）的访问权限 |
+
+- 安装脚本只在**没有** `config driver` 段时合并默认配置，不会覆盖已有配置。
+- 在 LuCI 面板「配置」页保存后，会写回 `/etc/config/nut_server`、重新生成 NUT 配置并重启 `nut-server`。
+- 默认的 `blazer_usb` 通过 libusb 访问 `/dev/bus/usb/001/00x`；`nut-server` 依据 `vendorid`/`productid` 调整权限，插拔后由 hotplug 脚本兜底。
+
+常用 NUT 变量：
 
 | 变量 | 用途 | 缺失时显示 |
 |------|------|-----------|
@@ -61,6 +83,9 @@ upsc ups
 | `input.voltage` / `output.voltage` | 输入/输出电压 | 0 V |
 | `ups.status` | `OL` / `OB` / `OFF` | 未知 |
 | `ups.realpower` | 实际功率（W） | 由额定功率 × 负载估算 |
+| `ups.beeper.status` | 蜂鸣器状态（`enabled`/`disabled`/`muted`） | 空字符串 |
+| `ups.test.result` | 最近一次自检结果 | 空字符串 |
+| `ups.alarm` | 当前告警文本 | 空字符串 |
 
 不同品牌 UPS 暴露的变量不同，缺失的项显示 0 属于正常现象。
 
@@ -71,11 +96,25 @@ apk del luci-app-ups-monitor     # apk 系统
 opkg remove luci-app-ups-monitor # opkg 系统
 ```
 
+`/etc/config/nut_server` 是 `nut-server` 的 conffile，`/etc/hotplug.d/usb/20-nut-ups` 由安装脚本生成，二者都不会被自动删除；如不再需要可手动删除：
+
+```sh
+rm -f /etc/config/nut_server /etc/hotplug.d/usb/20-nut-ups
+```
+
 ## 常见问题
 
 **页面能打开，但数值全是 0 或「未知」**
 
-说明 CGI 正常工作但 NUT 没有数据。SSH 登录路由器执行 `upsc ups`，确认输出里有 `battery.charge`、`ups.status` 等变量；没有就先修好 NUT 服务。
+说明 CGI 正常工作但 NUT 没有数据。SSH 登录路由器执行：
+
+```sh
+uci show nut_server          # 应有 config driver 'ups' 段
+upsc ups                     # 应有 battery.charge / ups.status 等变量
+ls -l /dev/bus/usb/001/      # blazer_usb 需要 nut 用户可读写对应节点
+```
+
+没有 `config driver` 段说明默认配置没有安装成功，可重新安装本包或执行 `/etc/init.d/nut-server restart`；`upsc` 无输出时先按 [NUT 文档](https://networkupstools.org/docs/user-manual.chunked/index.html) 修好 NUT 服务。
 
 **页面提示「无法连接 UPS 服务」**
 

@@ -1,19 +1,47 @@
+# SPDX-License-Identifier: MIT
+# Default NUT server configuration installed by luci-app-ups-monitor.
+#
+# The package post-install script merges this file only when no
+# "config driver" section is configured yet, so existing user settings are
+# preserved.
+#
+# The schema is the one understood by the stock OpenWrt/ImmortalWrt
+# nut-server init script (which regenerates /var/etc/nut/*.conf on every
+# start/reload):
+#   config driver         -> ups.conf
+#   config listen_address -> upsd.conf LISTEN
+#   config user           -> upsd.users
+#   config upsd 'upsd'    -> upsd.conf global settings and runas
+#
+# Default device: INNO TECH USB to Serial (USB ID 0665:5161), Megatec/Q1
+# protocol, handled by blazer_usb over libusb (/dev/bus/usb/...).
+# HID based UPSes usually need driver 'usbhid-ups' instead.
+
 config driver 'ups'
-	option enabled '1'
 	option driver 'blazer_usb'
 	option port 'auto'
 	option desc 'UPS Device'
+	# USB IDs let the stock init script (ensure_usb_ups_access) and the USB
+	# hotplug script grant the nut user access to /dev/bus/usb/... nodes.
+	option vendorid '0665'
+	option productid '5161'
 
-config upsd
+config upsd 'upsd'
 	option enabled '1'
-	option listen_address '127.0.0.1'
-	option listen_port '3493'
+	# User the NUT driver/upsd processes run as.
+	option runas 'nut'
+
+config listen_address 'listen'
+	option address '127.0.0.1'
+	option port '3493'
 
 config user 'admin'
+	option username 'admin'
 	option password 'admin'
 	option actions 'SET'
-	option instcmds 'ALL'
+	list instcmd 'ALL'
 
 config user 'monuser'
+	option username 'monuser'
 	option password 'monpass'
-	option upsmon 'master'
+	option upsmon 'primary'

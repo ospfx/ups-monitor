@@ -107,8 +107,9 @@ jobs:
         run: |
           set -o pipefail
           cd sdk
-          # Build only this package; runtime DEPENDS (luci-base, nut-upsc)
-          # are resolved by apk/opkg on the router, not compiled here.
+          # Build only this package; runtime DEPENDS (luci-base, nut-server,
+          # nut-upsc, nut-upscmd, nut-driver-blazer_usb) are resolved by
+          # apk/opkg on the router, not compiled here.
           make -C package/luci-app-ups-monitor TOPDIR="$PWD" compile V=s -j"$(nproc)" 2>&1 | tee compile.log
 
 
@@ -218,7 +219,9 @@ jobs:
             opkg install ./luci-app-ups-monitor_*.ipk
             ```
 
-            依赖 `luci-base`、`nut-upsc` 会由包管理器自动安装。安装后从 LuCI「服务 → UPS Monitor」进入，或访问 `http://<路由器IP>/ups/`。
+            依赖 `luci-base`、`nut-server`、`nut-upsc`、`nut-upscmd`、`nut-driver-blazer_usb` 会由包管理器自动安装。安装后从 LuCI「服务 → UPS Monitor」进入，或访问 `http://<路由器IP>/ups/`。
+
+            默认配置使用 `blazer_usb`（INNO TECH 0665:5161）；包安装时会在没有 `config driver` 段时合并 `/etc/config/nut_server`、生成 `/var/etc/nut/*.conf` 并重启 `nut-server`。
 
             使用说明见仓库 README，校验值见 `sha256sums.txt`。
         env:

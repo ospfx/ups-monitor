@@ -25,8 +25,10 @@ npm run build      # vue-tsc + vite build
 
 ```
 openwrt/                 OpenWrt 打包文件
-  Makefile               包定义（luci-app-ups-monitor）
-  files/controller/ups_monitor.uc  LuCI 接口，调用 upsc 输出 JSON（需登录）
+  Makefile               包定义（luci-app-ups-monitor），含依赖与 postinst
+  files/controller/ups_monitor.uc  LuCI 接口，调用 upsc/upscmd 并读写 /etc/config/nut_server（需登录）
+  files/etc/config/nut_server      默认 UCI 配置（与 stock nut-server 的 UCI schema 一致）
+  files/usr/lib/nut/uci-to-nut.sh  UCI -> /var/etc/nut/*.conf 转换（stock init 脚本的兜底）
   files/view/dashboard.js          LuCI 页面，内嵌 /ups/ 面板
   files/luci-app-ups-monitor.json  LuCI 菜单/路由定义
 src/                     前端源码
@@ -50,6 +52,12 @@ make package/luci-app-ups-monitor/compile V=s -j$(nproc)
 ```
 
 产物在 `bin/packages/*/base/`（apk）或 `bin/packages/*/base/`（ipk）。
+
+## 打包注意事项
+
+- **Makefile 中的 `$$` 转义**：`postinst` 的 heredoc 里需要传给安装后 shell 的变量必须写成 `$$`（例如 `$$ACTION`、`$$PRODUCT`、`$$dev`），否则 make 会在展开 define 时把 `$A`、`$P` 当成 make 变量而吃掉，生成的热插拔脚本会变成 `[ "CTION" = "add" ]` 这样的坏脚本。修改后务必用 `make -n` 或实际安装后 `cat /etc/hotplug.d/usb/20-nut-ups` 检查。
+- `postinst` 只应在没有 `config driver` 段时合并默认配置，不能覆盖用户已有的 `/etc/config/nut_server`。
+- `save_config` 调用 `system()` 时必须把命令输出重定向到 `/dev/null`，否则输出会混入 CGI JSON 响应并导致 uhttpd 返回 502。
 
 ## CI 与发布
 

@@ -87,6 +87,14 @@
 
 ## 版本历史
 
+### v1.4.1 (2026-11-30)
+- 修复安装后 `/etc/hotplug.d/usb/20-nut-ups` 里的 `$ACTION`/`$PRODUCT`/`$dev` 被 make 展开吃掉的问题（Makefile 中改用 `$$` 转义）
+- 修复默认 `/etc/config/nut_server` 不生效：仅在缺少 `config driver` 段时合并默认配置，不覆盖已有配置
+- 默认配置与 stock `nut-server` 的 UCI schema 对齐（`config driver` / `config upsd 'upsd'` / `config listen_address` / `config user`），保存配置时保留 `runas` 等选项
+- 修复保存配置返回 502：`uci-to-nut.sh` 与 `nut-server restart` 的输出重定向到 `/dev/null`，不再污染 CGI JSON 响应
+- 数据接口新增 `ups.beeper.status`、`ups.test.result`、`ups.alarm` 字段（供前端交互）
+- 依赖补全 `nut-server`、`nut-upscmd`、`nut-driver-blazer_usb`；USB 设备节点（`/dev/bus/usb/...`、`/dev/hidraw*`）权限由 hotplug 脚本授予 `nut` 用户
+
 ### v1.1.0 (2024-11-xx)
 - 将数据接口嵌入 LuCI 并增加会话保护
 - 隐藏嵌入模式下的应用标题栏
