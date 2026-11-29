@@ -94,6 +94,9 @@
 - 修复保存配置返回 502：`uci-to-nut.sh` 与 `nut-server restart` 的输出重定向到 `/dev/null`，不再污染 CGI JSON 响应
 - 数据接口新增 `ups.beeper.status`、`ups.test.result`、`ups.alarm` 字段（供前端交互）
 - 依赖补全 `nut-server`、`nut-upscmd`、`nut-driver-blazer_usb`；USB 设备节点（`/dev/bus/usb/...`、`/dev/hidraw*`）权限由 hotplug 脚本授予 `nut` 用户
+- 控制卡片交互改进：蜂鸣器/电池测试状态总览，命令执行后轮询 NUT 并校验真实状态变化（如“蜂鸣器已切换为：已关闭”），完整电池测试二次确认
+- 配置页体验：驱动中文说明、字段提示、保存确认与结果、NUT 连接状态、自动检测设备中文展示
+- “更多命令”按用途分类并中文化（中文名 + 说明 + 风险徽标），危险命令二次确认；未翻译命令回退显示原始说明
 
 ### v1.1.0 (2024-11-xx)
 - 将数据接口嵌入 LuCI 并增加会话保护
