@@ -1,24 +1,176 @@
 <script setup lang="ts">
-import { ref, onMounted, computed } from 'vue'
+import { computed, onMounted, ref } from 'vue'
+import { useUPSStore } from '@/stores/ups'
 import { configApi } from '@/api/ups'
+import type { FeedbackMessage } from '@/types/ui'
+import ConfirmDialog from '@/components/ConfirmDialog.vue'
+import FeedbackBanner from '@/components/FeedbackBanner.vue'
+import { useConfirm, type ConfirmDialogOptions } from '@/composables/useConfirm'
+
+interface DriverConfig {
+  name: string
+  enabled: boolean
+  driver: string
+  port: string
+  desc: string
+}
+
+interface UpsdConfig {
+  enabled: boolean
+  listen_address: string
+  listen_port: number
+}
+
+interface UserConfig {
+  name: string
+  password: string
+  actions: string
+  instcmds: string
+  upsmon: string
+}
+
+interface NutConfig {
+  drivers: DriverConfig[]
+  upsd: UpsdConfig
+  users: UserConfig[]
+}
+
+interface DetectedDevice {
+  path: string
+  name: string
+  vendor_id: string
+  product_id: string
+  suggested_driver: string
+}
+
+interface DriverOption {
+  name: string
+  desc?: string
+}
+
+interface DriverInfo {
+  label: string
+  hint: string
+}
+
+const DRIVER_INFO: Record<string, DriverInfo> = {
+  'usbhid-ups': {
+    label: 'USB HID 驱动',
+    hint: '大多数 USB 接口 UPS 通用，优先选择。'
+  },
+  'blazer_usb': {
+    label: 'Megatec/Q1 协议 USB 驱动',
+    hint: '用于部分国产或 Megatec 兼容的 USB UPS。'
+  },
+  'nutdrv_qx': {
+    label: 'Q* 协议驱动（Megatec/Qx）',
+    hint: '兼容性更广的 Megatec 协议驱动，可作为 usbhid-ups 的替代。'
+  },
+  'blazer_ser': {
+    label: 'Megatec/Q1 协议串口驱动',
+    hint: '使用串口（如 /dev/ttyUSB0）连接时选择。'
+  },
+  'apcsmart': {
+    label: 'APC Smart 协议串口驱动',
+    hint: '适用于 APC Smart 系列的串口 UPS。'
+  },
+  'bcmxcp_usb': {
+    label: 'BCM/XCP 协议 USB 驱动',
+    hint: '适用于部分 Eaton / Powerware USB UPS。'
+  },
+  'dummy-ups': {
+    label: '虚拟测试驱动',
+    hint: '仅用于调试和演示，不会连接真实 UPS。'
+  }
+}
+
+const BACKEND_MESSAGES: Record<string, string> = {
+  'Configuration saved and service restarted': '配置已保存，NUT 服务已重启。',
+  'Invalid configuration data': '配置数据无效，请检查填写内容。',
+  'No configuration data provided': '未收到配置数据，请刷新页面后重试。',
+  'Failed to commit UCI configuration': '写入 UCI 配置失败，请查看系统日志。',
+  'Failed to convert UCI configuration': '生成 NUT 配置文件失败，请检查驱动与用户配置。',
+  'Failed to restart NUT service': 'NUT 服务重启失败，请查看系统日志。'
+}
+
+function defaultConfig(): NutConfig {
+  return {
+    drivers: [{ name: 'ups', enabled: true, driver: 'usbhid-ups', port: 'auto', desc: 'UPS Device' }],
+    upsd: { enabled: true, listen_address: '127.0.0.1', listen_port: 3493 },
+    users: [
+      { name: 'admin', password: 'admin', actions: 'SET', instcmds: 'ALL', upsmon: '' },
+      { name: 'monuser', password: 'monpass', actions: '', instcmds: '', upsmon: 'master' }
+    ]
+  }
+}
+
+const upsStore = useUPSStore()
+const { state: confirmState, confirm: askConfirm, settle: settleConfirm } = useConfirm()
 
 const loading = ref(false)
 const saving = ref(false)
 const detecting = ref(false)
+const refreshingConnection = ref(false)
+const applyingDevice = ref<string | null>(null)
 const advancedMode = ref(false)
-const message = ref<{ type: 'success' | 'error'; text: string } | null>(null)
+const message = ref<FeedbackMessage | null>(null)
+const config = ref<NutConfig>(defaultConfig())
+const availableDrivers = ref<DriverOption[]>([])
+const detectedDevices = ref<DetectedDevice[]>([])
 
-const config = ref({
-  drivers: [{ name: 'ups', enabled: true, driver: 'usbhid-ups', port: 'auto', desc: 'UPS Device' }],
-  upsd: { enabled: true, listen_address: '127.0.0.1', listen_port: 3493 },
-  users: [
-    { name: 'admin', password: 'admin', actions: 'SET', instcmds: 'ALL', upsmon: '' },
-    { name: 'monuser', password: 'monpass', actions: '', instcmds: '', upsmon: 'master' }
-  ]
+const mainDriver = computed(() => (config.value.drivers.length > 0 ? config.value.drivers[0] : null))
+
+const driverOptions = computed<DriverOption[]>(() => {
+  const options = [...availableDrivers.value]
+  const names = new Set(options.map((option) => option.name))
+  for (const driver of config.value.drivers) {
+    if (driver.driver && !names.has(driver.driver)) {
+      names.add(driver.driver)
+      options.push({ name: driver.driver })
+    }
+  }
+  return options
 })
 
-const availableDrivers = ref<any[]>([])
-const detectedDevices = ref<any[]>([])
+const nutConnection = computed(() => {
+  if (upsStore.loading && !upsStore.status) {
+    return {
+      label: '连接中…',
+      detail: '正在获取 UPS 状态',
+      textClass: 'text-yellow-400',
+      dotClass: 'bg-yellow-400 animate-pulse',
+      badgeClass: 'border-yellow-500/40 bg-yellow-500/10 text-yellow-400'
+    }
+  }
+  if (upsStore.status) {
+    const device = [upsStore.status.device.manufacturer, upsStore.status.device.model]
+      .filter((part) => Boolean(part && part.trim()))
+      .join(' ')
+    return {
+      label: '已连接',
+      detail: `${upsStore.status.name}${device ? ` · ${device}` : ''}`,
+      textClass: 'text-green-400',
+      dotClass: 'bg-green-400',
+      badgeClass: 'border-green-500/40 bg-green-500/10 text-green-400'
+    }
+  }
+  if (upsStore.error) {
+    return {
+      label: '未连接',
+      detail: upsStore.error,
+      textClass: 'text-red-400',
+      dotClass: 'bg-red-400',
+      badgeClass: 'border-red-500/40 bg-red-500/10 text-red-400'
+    }
+  }
+  return {
+    label: '未知',
+    detail: '尚未获取 UPS 状态，请检查 NUT 服务',
+    textClass: 'text-gray-400',
+    dotClass: 'bg-gray-500',
+    badgeClass: 'border-gray-500/40 bg-gray-500/10 text-gray-400'
+  }
+})
 
 onMounted(async () => {
   await loadConfig()
@@ -26,16 +178,57 @@ onMounted(async () => {
 })
 
 async function loadConfig() {
+  loading.value = true
   try {
-    loading.value = true
     const data = await configApi.getConfig()
-    if (data.drivers && data.drivers.length > 0) {
-      config.value = data
-    }
-  } catch (error: any) {
-    message.value = { type: 'error', text: error.message || '加载配置失败' }
+    applyLoadedConfig(data)
+  } catch (error) {
+    message.value = { type: 'error', title: '加载配置失败', lines: [errorText(error)] }
   } finally {
     loading.value = false
+  }
+}
+
+function applyLoadedConfig(data: any) {
+  const drivers: DriverConfig[] = Array.isArray(data?.drivers)
+    ? data.drivers.map((driver: any) => ({
+        name: String(driver?.name ?? 'ups'),
+        enabled: Boolean(driver?.enabled),
+        driver: String(driver?.driver ?? 'usbhid-ups'),
+        port: String(driver?.port ?? 'auto'),
+        desc: String(driver?.desc ?? '')
+      }))
+    : []
+
+  const rawUpsd = data?.upsd
+  const upsd: UpsdConfig = {
+    enabled: Boolean(rawUpsd?.enabled),
+    listen_address: String(rawUpsd?.listen_address ?? '127.0.0.1'),
+    listen_port: Number(rawUpsd?.listen_port) || 3493
+  }
+
+  const users: UserConfig[] = Array.isArray(data?.users)
+    ? data.users.map((user: any) => ({
+        name: String(user?.name ?? 'admin'),
+        password: String(user?.password ?? ''),
+        actions: String(user?.actions ?? ''),
+        instcmds: String(user?.instcmds ?? ''),
+        upsmon: String(user?.upsmon ?? '')
+      }))
+    : []
+
+  config.value = {
+    drivers: drivers.length > 0 ? drivers : defaultConfig().drivers,
+    upsd,
+    users
+  }
+
+  if (drivers.length === 0) {
+    message.value = {
+      type: 'warning',
+      title: '未发现已配置的 UPS 驱动',
+      lines: ['当前显示的是默认配置，请确认驱动与端口后保存。']
+    }
   }
 }
 
@@ -44,316 +237,471 @@ async function loadDrivers() {
     availableDrivers.value = await configApi.listDrivers()
   } catch (error) {
     console.error('Failed to load drivers:', error)
+    message.value = {
+      type: 'warning',
+      title: '无法获取驱动列表',
+      lines: ['将仅显示当前配置中的驱动，请检查后端服务。']
+    }
+  }
+}
+
+function driverLabel(name: string): string {
+  const info = DRIVER_INFO[name]
+  return info ? `${name} · ${info.label}` : name
+}
+
+function driverHint(name: string): string {
+  return DRIVER_INFO[name]?.hint ?? '未知驱动：请确认驱动名称与 UPS 的通信协议匹配。'
+}
+
+function deviceDisplayName(device: DetectedDevice): string {
+  return device.name?.trim() || '未识别设备'
+}
+
+function deviceVendorText(device: DetectedDevice): string {
+  const ids = [device.vendor_id, device.product_id].filter((part) => Boolean(part && part.trim()))
+  return ids.length > 0 ? `VID:PID ${ids.join(':')}` : '未知 VID/PID'
+}
+
+function errorText(error: unknown): string {
+  return error instanceof Error ? error.message : '未知错误，请稍后重试。'
+}
+
+function translateBackendMessage(raw?: string): string {
+  const text = (raw ?? '').trim()
+  if (!text) return ''
+  return BACKEND_MESSAGES[text] ?? `后端返回：${text}`
+}
+
+async function refreshConnection() {
+  if (refreshingConnection.value) return
+  refreshingConnection.value = true
+  try {
+    await upsStore.fetchStatus(upsStore.status?.name || 'ups')
+  } finally {
+    refreshingConnection.value = false
   }
 }
 
 async function detectDevices() {
+  if (detecting.value) return
+  detecting.value = true
+  message.value = { type: 'info', title: '正在扫描 USB 设备…', lines: ['此过程通常需要几秒钟。'] }
   try {
-    detecting.value = true
-    message.value = null
-    detectedDevices.value = await configApi.detectDevices()
-    
-    if (detectedDevices.value.length === 0) {
-      message.value = { type: 'error', text: '未检测到 USB UPS 设备' }
+    const devices = (await configApi.detectDevices()) as DetectedDevice[]
+    detectedDevices.value = devices
+    if (devices.length === 0) {
+      message.value = {
+        type: 'warning',
+        title: '未检测到 USB UPS 设备',
+        lines: ['请确认 UPS 已通过 USB 连接并上电，然后重新检测。']
+      }
     } else {
-      message.value = { type: 'success', text: `检测到 ${detectedDevices.value.length} 个设备` }
+      message.value = {
+        type: 'success',
+        title: `检测到 ${devices.length} 个 USB 设备`,
+        lines: devices.map((device) => `${deviceDisplayName(device)}（${device.path}）`)
+      }
     }
-  } catch (error: any) {
-    message.value = { type: 'error', text: error.message || '设备检测失败' }
+  } catch (error) {
+    message.value = { type: 'error', title: '设备检测失败', lines: [errorText(error)] }
   } finally {
     detecting.value = false
   }
 }
 
-async function saveConfig() {
-  if (!confirm('确定要保存配置并重启 NUT 服务吗？这将中断当前的 UPS 监控。')) {
-    return
+async function applyDetectedDevice(device: DetectedDevice) {
+  if (applyingDevice.value) return
+  const suggestedDriver = device.suggested_driver || 'usbhid-ups'
+  const options: ConfirmDialogOptions = {
+    title: '应用检测到的设备配置？',
+    message: `将使用 ${driverLabel(suggestedDriver)} 作为驱动，并将端口设置为 auto。`,
+    details: [
+      `设备：${deviceDisplayName(device)}（${device.path}）`,
+      '会覆盖当前 UPS 名称、驱动与端口配置',
+      '点击“保存并重启服务”后才会生效'
+    ],
+    confirmText: '应用配置'
   }
-  
+  if (!(await askConfirm(options))) return
+
+  applyingDevice.value = device.path
   try {
-    saving.value = true
-    message.value = null
-    
+    if (config.value.drivers.length === 0) {
+      config.value.drivers.push({
+        name: 'ups',
+        enabled: true,
+        driver: suggestedDriver,
+        port: 'auto',
+        desc: deviceDisplayName(device)
+      })
+    } else {
+      const target = config.value.drivers[0]
+      target.driver = suggestedDriver
+      target.port = 'auto'
+      target.desc = deviceDisplayName(device) || target.desc
+    }
+    message.value = {
+      type: 'success',
+      title: '已应用设备配置',
+      lines: ['驱动和端口已更新，请在完成后点击“保存并重启服务”使其生效。']
+    }
+  } finally {
+    applyingDevice.value = null
+  }
+}
+
+async function saveConfig() {
+  if (saving.value || loading.value) return
+
+  const options: ConfirmDialogOptions = {
+    title: '保存配置并重启 NUT 服务？',
+    message: '配置会写入 UCI 并重新生成 NUT 配置文件，随后重启 NUT 服务。',
+    details: [
+      '保存期间 UPS 监控会短暂中断（约数秒）',
+      '若正在执行电池测试，测试可能会被中断',
+      '如驱动或端口填写有误，UPS 可能暂时失联'
+    ],
+    confirmText: '保存并重启'
+  }
+  if (!(await askConfirm(options))) return
+
+  saving.value = true
+  message.value = { type: 'info', title: '正在保存配置…', lines: ['正在写入配置并重启 NUT 服务。'] }
+  try {
     const result = await configApi.saveConfig(config.value)
-    
     if (result.success) {
-      message.value = { type: 'success', text: result.message || '配置已保存并重启服务' }
-      // 延迟重新加载配置
-      setTimeout(() => {
-        loadConfig()
+      const translated = translateBackendMessage(result.message)
+      message.value = {
+        type: 'success',
+        title: '配置已保存',
+        lines: [translated || 'NUT 服务已重启。', '监控数据将在数秒后恢复。']
+      }
+      window.setTimeout(() => {
+        void loadConfig()
+        void upsStore.fetchStatus(upsStore.status?.name || 'ups')
       }, 2000)
     } else {
-      message.value = { type: 'error', text: result.error || '保存配置失败' }
+      message.value = {
+        type: 'error',
+        title: '保存配置失败',
+        lines: [translateBackendMessage(result.error) || '请检查配置后重试。']
+      }
     }
-  } catch (error: any) {
-    message.value = { type: 'error', text: error.message || '保存失败' }
+  } catch (error) {
+    message.value = { type: 'error', title: '保存配置失败', lines: [errorText(error)] }
   } finally {
     saving.value = false
   }
 }
-
-function applyDetectedDevice(device: any) {
-  if (config.value.drivers.length === 0) {
-    config.value.drivers.push({
-      name: 'ups',
-      enabled: true,
-      driver: device.suggested_driver || 'usbhid-ups',
-      port: 'auto',
-      desc: device.name || 'UPS Device'
-    })
-  } else {
-    config.value.drivers[0].driver = device.suggested_driver || 'usbhid-ups'
-    config.value.drivers[0].desc = device.name || 'UPS Device'
-  }
-  
-  message.value = { type: 'success', text: '已应用检测到的设备配置' }
-  setTimeout(() => {
-    message.value = null
-  }, 3000)
-}
-
-const mainDriver = computed(() => {
-  return config.value.drivers.length > 0 ? config.value.drivers[0] : null
-})
 </script>
 
 <template>
   <div class="card">
-    <div class="flex items-center justify-between mb-4">
-      <h3 class="text-lg font-medium text-white">NUT 配置</h3>
-      <div class="flex gap-2">
+    <!-- 标题与操作 -->
+    <div class="mb-4 flex flex-wrap items-start justify-between gap-3">
+      <div>
+        <h3 class="text-lg font-medium text-white">NUT 配置</h3>
+        <p class="mt-0.5 text-xs text-gray-500">配置 UPS 驱动、upsd 服务与命令账户</p>
+      </div>
+      <div class="flex flex-wrap items-center gap-2">
+        <span
+          :class="[
+            'inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs',
+            nutConnection.badgeClass
+          ]"
+          :title="nutConnection.detail"
+        >
+          <span :class="['h-1.5 w-1.5 rounded-full', nutConnection.dotClass]"></span>
+          {{ nutConnection.label }}
+        </span>
         <button
+          type="button"
+          class="rounded-lg bg-dark-border px-3 py-1.5 text-sm text-gray-400 transition-colors hover:bg-gray-700"
           @click="advancedMode = !advancedMode"
-          class="px-3 py-1 rounded text-sm bg-dark-border text-gray-400 hover:bg-gray-700 transition-colors"
         >
           {{ advancedMode ? '简单模式' : '高级模式' }}
         </button>
         <button
-          @click="detectDevices"
+          type="button"
           :disabled="detecting"
-          class="px-3 py-1 rounded text-sm bg-accent-cyan text-dark-bg hover:bg-cyan-600 transition-colors disabled:opacity-50"
+          class="inline-flex items-center gap-1.5 rounded-lg bg-accent-cyan px-3 py-1.5 text-sm text-dark-bg transition-colors hover:bg-cyan-600 disabled:cursor-not-allowed disabled:opacity-50"
+          @click="detectDevices"
         >
-          {{ detecting ? '检测中...' : '自动检测设备' }}
+          <span v-if="detecting" class="spinner"></span>
+          {{ detecting ? '检测中…' : '自动检测设备' }}
         </button>
       </div>
     </div>
 
-    <!-- 消息提示 -->
+    <!-- NUT 连接状态 -->
     <div
-      v-if="message"
-      :class="[
-        'mb-4 p-3 rounded-lg text-sm',
-        message.type === 'success' 
-          ? 'bg-green-500 bg-opacity-10 border border-green-500 text-green-400'
-          : 'bg-red-500 bg-opacity-10 border border-red-500 text-red-400'
-      ]"
+      class="mb-4 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-dark-border bg-gray-800/40 px-3 py-2"
     >
-      {{ message.text }}
+      <div class="flex min-w-0 flex-wrap items-center gap-2 text-xs text-gray-400">
+        <span aria-hidden="true">🔌</span>
+        <span>NUT 连接</span>
+        <span :class="['font-medium', nutConnection.textClass]">{{ nutConnection.label }}</span>
+        <span class="text-gray-600">·</span>
+        <span class="min-w-0 truncate">{{ nutConnection.detail }}</span>
+      </div>
+      <button
+        type="button"
+        :disabled="refreshingConnection"
+        class="shrink-0 text-[11px] text-accent-cyan transition-colors hover:text-cyan-300 disabled:cursor-not-allowed disabled:opacity-50"
+        @click="refreshConnection"
+      >
+        {{ refreshingConnection ? '刷新中…' : '刷新' }}
+      </button>
     </div>
 
-    <!-- 检测到的设备列表 -->
-    <div v-if="detectedDevices.length > 0" class="mb-4 p-3 rounded-lg bg-dark-surface border border-dark-border">
-      <div class="text-sm font-medium text-white mb-2">检测到的设备：</div>
+    <!-- 操作反馈 -->
+    <FeedbackBanner v-if="message" :message="message" class="mb-4" @dismiss="message = null" />
+
+    <!-- 检测到的设备 -->
+    <div v-if="detectedDevices.length > 0" class="mb-4 rounded-lg border border-dark-border bg-gray-800/40 p-3">
+      <div class="mb-2 flex items-center justify-between gap-2">
+        <div class="text-sm font-medium text-white">检测到的 USB 设备</div>
+        <button
+          type="button"
+          class="text-[11px] text-gray-500 transition-colors hover:text-gray-300"
+          @click="detectedDevices = []"
+        >
+          收起
+        </button>
+      </div>
       <div class="space-y-2">
         <div
           v-for="device in detectedDevices"
           :key="device.path"
-          class="flex items-center justify-between p-2 rounded bg-gray-800"
+          class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-dark-border bg-dark-surface p-2.5"
         >
-          <div class="text-sm">
-            <div class="text-white font-medium">{{ device.name }}</div>
-            <div class="text-gray-400 text-xs mt-1">
-              {{ device.path }} ({{ device.vendor_id }}:{{ device.product_id }})
+          <div class="min-w-0 text-sm">
+            <div class="font-medium text-white">{{ deviceDisplayName(device) }}</div>
+            <div class="mt-0.5 text-xs text-gray-400">
+              {{ device.path }}<span class="mx-1 text-gray-600">·</span>{{ deviceVendorText(device) }}
             </div>
-            <div class="text-accent-cyan text-xs mt-1">
-              建议驱动: {{ device.suggested_driver }}
-            </div>
+            <div class="mt-0.5 text-xs text-accent-cyan">建议驱动：{{ driverLabel(device.suggested_driver) }}</div>
+            <div class="mt-0.5 text-[11px] text-gray-500">{{ driverHint(device.suggested_driver) }}</div>
           </div>
           <button
+            type="button"
+            :disabled="Boolean(applyingDevice)"
+            class="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-accent-cyan/50 bg-cyan-500/10 px-3 py-1.5 text-xs text-accent-cyan transition-colors hover:bg-cyan-500/20 disabled:cursor-not-allowed disabled:opacity-50"
             @click="applyDetectedDevice(device)"
-            class="px-3 py-1 rounded text-xs bg-accent-cyan text-dark-bg hover:bg-cyan-600 transition-colors"
           >
-            应用
+            <span v-if="applyingDevice === device.path" class="spinner"></span>
+            {{ applyingDevice === device.path ? '应用中…' : '应用此设备' }}
           </button>
         </div>
       </div>
+      <p class="mt-2 text-[11px] text-gray-500">应用后需保存并重启 NUT 服务才会生效。</p>
     </div>
 
-    <div v-if="loading" class="text-center py-8 text-gray-400">
-      加载配置中...
+    <div v-if="loading" class="flex items-center justify-center gap-2 py-8 text-sm text-gray-400">
+      <span class="spinner"></span>
+      正在加载 NUT 配置…
     </div>
 
     <div v-else class="space-y-4">
       <!-- 简单模式 -->
       <div v-if="!advancedMode && mainDriver" class="space-y-3">
         <div>
-          <label class="block text-sm font-medium text-gray-300 mb-2">UPS 名称</label>
+          <label class="mb-2 block text-sm font-medium text-gray-300" for="ups-name">UPS 名称</label>
           <input
+            id="ups-name"
             v-model="mainDriver.name"
             type="text"
-            class="w-full px-3 py-2 rounded-lg bg-gray-800 border border-gray-600 text-white focus:border-accent-cyan focus:outline-none"
+            class="w-full rounded-lg border border-gray-600 bg-gray-800 px-3 py-2 text-white focus:border-accent-cyan focus:outline-none"
             placeholder="ups"
           />
+          <p class="mt-1 text-xs text-gray-500">
+            NUT 中这台 UPS 的标识，通常保持 ups；状态与命令接口都会使用该名称。
+          </p>
         </div>
 
         <div>
-          <label class="block text-sm font-medium text-gray-300 mb-2">驱动</label>
+          <label class="mb-2 block text-sm font-medium text-gray-300" for="ups-driver">驱动</label>
           <select
+            id="ups-driver"
             v-model="mainDriver.driver"
-            class="w-full px-3 py-2 rounded-lg bg-gray-800 border border-gray-600 text-white focus:border-accent-cyan focus:outline-none"
+            class="w-full rounded-lg border border-gray-600 bg-gray-800 px-3 py-2 text-white focus:border-accent-cyan focus:outline-none"
           >
-            <option v-for="driver in availableDrivers" :key="driver.name" :value="driver.name">
-              {{ driver.name }} - {{ driver.desc }}
+            <option v-for="driver in driverOptions" :key="driver.name" :value="driver.name">
+              {{ driverLabel(driver.name) }}
             </option>
           </select>
+          <p class="mt-1 text-xs text-gray-500">{{ driverHint(mainDriver.driver) }}</p>
         </div>
 
         <div>
-          <label class="block text-sm font-medium text-gray-300 mb-2">USB 端口</label>
+          <label class="mb-2 block text-sm font-medium text-gray-300" for="ups-port">USB 端口</label>
           <input
+            id="ups-port"
             v-model="mainDriver.port"
             type="text"
-            class="w-full px-3 py-2 rounded-lg bg-gray-800 border border-gray-600 text-white focus:border-accent-cyan focus:outline-none"
+            class="w-full rounded-lg border border-gray-600 bg-gray-800 px-3 py-2 text-white focus:border-accent-cyan focus:outline-none"
             placeholder="auto"
           />
-          <div class="text-xs text-gray-400 mt-1">通常使用 "auto" 自动检测</div>
+          <p class="mt-1 text-xs text-gray-500">
+            通常使用 auto 自动检测；也可填写 /dev/ttyUSB0、/dev/hidraw0 等实际设备路径。
+          </p>
         </div>
 
         <div>
-          <label class="block text-sm font-medium text-gray-300 mb-2">描述</label>
+          <label class="mb-2 block text-sm font-medium text-gray-300" for="ups-desc">描述</label>
           <input
+            id="ups-desc"
             v-model="mainDriver.desc"
             type="text"
-            class="w-full px-3 py-2 rounded-lg bg-gray-800 border border-gray-600 text-white focus:border-accent-cyan focus:outline-none"
+            class="w-full rounded-lg border border-gray-600 bg-gray-800 px-3 py-2 text-white focus:border-accent-cyan focus:outline-none"
             placeholder="UPS Device"
           />
+          <p class="mt-1 text-xs text-gray-500">仅用于显示，可填写设备型号或摆放位置。</p>
         </div>
+      </div>
+
+      <div v-else-if="!advancedMode" class="rounded-lg border border-dark-border bg-gray-800/40 p-3 text-sm text-gray-400">
+        尚未配置 UPS 驱动，请点击“自动检测设备”或在高级模式中添加。
       </div>
 
       <!-- 高级模式 -->
       <div v-if="advancedMode" class="space-y-4">
         <!-- 驱动配置 -->
-        <div class="p-3 rounded-lg bg-dark-surface border border-dark-border">
-          <div class="text-sm font-medium text-white mb-3">驱动配置</div>
-          <div v-for="(driver, index) in config.drivers" :key="index" class="space-y-3 mb-4">
+        <div class="rounded-lg border border-dark-border bg-gray-800/40 p-3">
+          <div class="mb-1 text-sm font-medium text-white">驱动配置</div>
+          <p class="mb-3 text-xs text-gray-500">每个驱动对应一台 UPS，驱动与端口必须与实际连接方式匹配。</p>
+          <div v-for="(driver, index) in config.drivers" :key="index" class="mb-4 space-y-3 last:mb-0">
             <div class="grid grid-cols-2 gap-3">
               <div>
-                <label class="block text-xs text-gray-400 mb-1">名称</label>
+                <label class="mb-1 block text-xs text-gray-400">名称</label>
                 <input
                   v-model="driver.name"
                   type="text"
-                  class="w-full px-2 py-1 rounded bg-gray-800 border border-gray-600 text-white text-sm"
+                  class="w-full rounded border border-gray-600 bg-gray-800 px-2 py-1 text-sm text-white"
                 />
               </div>
               <div>
-                <label class="block text-xs text-gray-400 mb-1">驱动</label>
+                <label class="mb-1 block text-xs text-gray-400">驱动</label>
                 <select
                   v-model="driver.driver"
-                  class="w-full px-2 py-1 rounded bg-gray-800 border border-gray-600 text-white text-sm"
+                  class="w-full rounded border border-gray-600 bg-gray-800 px-2 py-1 text-sm text-white"
                 >
-                  <option v-for="d in availableDrivers" :key="d.name" :value="d.name">
-                    {{ d.name }}
+                  <option v-for="option in driverOptions" :key="option.name" :value="option.name">
+                    {{ driverLabel(option.name) }}
                   </option>
                 </select>
+                <p class="mt-1 text-[11px] text-gray-500">{{ driverHint(driver.driver) }}</p>
               </div>
               <div>
-                <label class="block text-xs text-gray-400 mb-1">端口</label>
+                <label class="mb-1 block text-xs text-gray-400">端口</label>
                 <input
                   v-model="driver.port"
                   type="text"
-                  class="w-full px-2 py-1 rounded bg-gray-800 border border-gray-600 text-white text-sm"
+                  class="w-full rounded border border-gray-600 bg-gray-800 px-2 py-1 text-sm text-white"
+                  placeholder="auto"
                 />
+                <p class="mt-1 text-[11px] text-gray-500">auto 自动检测，或填写 /dev/ttyUSB0 等路径。</p>
               </div>
               <div>
-                <label class="block text-xs text-gray-400 mb-1">描述</label>
+                <label class="mb-1 block text-xs text-gray-400">描述</label>
                 <input
                   v-model="driver.desc"
                   type="text"
-                  class="w-full px-2 py-1 rounded bg-gray-800 border border-gray-600 text-white text-sm"
+                  class="w-full rounded border border-gray-600 bg-gray-800 px-2 py-1 text-sm text-white"
                 />
               </div>
             </div>
-            <div class="flex items-center">
-              <input
-                v-model="driver.enabled"
-                type="checkbox"
-                class="mr-2"
-              />
+            <label class="flex items-center gap-2">
+              <input v-model="driver.enabled" type="checkbox" class="h-4 w-4" />
               <span class="text-sm text-gray-400">启用此驱动</span>
-            </div>
+            </label>
           </div>
         </div>
 
         <!-- upsd 配置 -->
-        <div class="p-3 rounded-lg bg-dark-surface border border-dark-border">
-          <div class="text-sm font-medium text-white mb-3">upsd 服务配置</div>
+        <div class="rounded-lg border border-dark-border bg-gray-800/40 p-3">
+          <div class="mb-1 text-sm font-medium text-white">upsd 服务配置</div>
+          <p class="mb-3 text-xs text-gray-500">upsd 负责向监控页面与 upsmon 提供 UPS 数据。</p>
           <div class="space-y-3">
-            <div class="flex items-center">
-              <input
-                v-model="config.upsd.enabled"
-                type="checkbox"
-                class="mr-2"
-              />
+            <label class="flex items-center gap-2">
+              <input v-model="config.upsd.enabled" type="checkbox" class="h-4 w-4" />
               <span class="text-sm text-gray-400">启用 upsd 服务</span>
-            </div>
+            </label>
             <div class="grid grid-cols-2 gap-3">
               <div>
-                <label class="block text-xs text-gray-400 mb-1">监听地址</label>
+                <label class="mb-1 block text-xs text-gray-400">监听地址</label>
                 <input
                   v-model="config.upsd.listen_address"
                   type="text"
-                  class="w-full px-2 py-1 rounded bg-gray-800 border border-gray-600 text-white text-sm"
+                  class="w-full rounded border border-gray-600 bg-gray-800 px-2 py-1 text-sm text-white"
                 />
+                <p class="mt-1 text-[11px] text-gray-500">
+                  127.0.0.1 仅本机访问；0.0.0.0 允许局域网访问（注意安全）。
+                </p>
               </div>
               <div>
-                <label class="block text-xs text-gray-400 mb-1">监听端口</label>
+                <label class="mb-1 block text-xs text-gray-400">监听端口</label>
                 <input
                   v-model.number="config.upsd.listen_port"
                   type="number"
-                  class="w-full px-2 py-1 rounded bg-gray-800 border border-gray-600 text-white text-sm"
+                  class="w-full rounded border border-gray-600 bg-gray-800 px-2 py-1 text-sm text-white"
                 />
+                <p class="mt-1 text-[11px] text-gray-500">NUT 默认端口为 3493。</p>
               </div>
             </div>
           </div>
         </div>
 
         <!-- 用户配置 -->
-        <div class="p-3 rounded-lg bg-dark-surface border border-dark-border">
-          <div class="text-sm font-medium text-white mb-3">用户配置</div>
-          <div v-for="(user, index) in config.users" :key="index" class="space-y-2 mb-4">
+        <div class="rounded-lg border border-dark-border bg-gray-800/40 p-3">
+          <div class="mb-1 text-sm font-medium text-white">用户配置</div>
+          <p class="mb-3 text-xs text-gray-500">执行 UPS 命令与监控告警所需的 NUT 账户权限。</p>
+          <div v-for="(user, index) in config.users" :key="index" class="mb-4 space-y-2 last:mb-0">
             <div class="grid grid-cols-2 gap-3">
               <div>
-                <label class="block text-xs text-gray-400 mb-1">用户名</label>
+                <label class="mb-1 block text-xs text-gray-400">用户名</label>
                 <input
                   v-model="user.name"
                   type="text"
-                  class="w-full px-2 py-1 rounded bg-gray-800 border border-gray-600 text-white text-sm"
+                  class="w-full rounded border border-gray-600 bg-gray-800 px-2 py-1 text-sm text-white"
                 />
               </div>
               <div>
-                <label class="block text-xs text-gray-400 mb-1">密码</label>
+                <label class="mb-1 block text-xs text-gray-400">密码</label>
                 <input
                   v-model="user.password"
                   type="password"
-                  class="w-full px-2 py-1 rounded bg-gray-800 border border-gray-600 text-white text-sm"
+                  class="w-full rounded border border-gray-600 bg-gray-800 px-2 py-1 text-sm text-white"
                 />
               </div>
               <div>
-                <label class="block text-xs text-gray-400 mb-1">权限 (actions)</label>
+                <label class="mb-1 block text-xs text-gray-400">变量权限 (actions)</label>
                 <input
                   v-model="user.actions"
                   type="text"
-                  class="w-full px-2 py-1 rounded bg-gray-800 border border-gray-600 text-white text-sm"
+                  class="w-full rounded border border-gray-600 bg-gray-800 px-2 py-1 text-sm text-white"
                   placeholder="SET"
                 />
+                <p class="mt-1 text-[11px] text-gray-500">允许修改变量，留空表示只读。</p>
               </div>
               <div>
-                <label class="block text-xs text-gray-400 mb-1">命令权限 (instcmds)</label>
+                <label class="mb-1 block text-xs text-gray-400">命令权限 (instcmds)</label>
                 <input
                   v-model="user.instcmds"
                   type="text"
-                  class="w-full px-2 py-1 rounded bg-gray-800 border border-gray-600 text-white text-sm"
+                  class="w-full rounded border border-gray-600 bg-gray-800 px-2 py-1 text-sm text-white"
                   placeholder="ALL"
+                />
+                <p class="mt-1 text-[11px] text-gray-500">允许执行的即时命令，ALL 表示全部命令。</p>
+              </div>
+              <div class="col-span-2">
+                <label class="mb-1 block text-xs text-gray-400">upsmon 角色</label>
+                <input
+                  v-model="user.upsmon"
+                  type="text"
+                  class="w-full rounded border border-gray-600 bg-gray-800 px-2 py-1 text-sm text-white"
+                  placeholder="master / slave，留空表示不用于监控"
                 />
               </div>
             </div>
@@ -361,16 +709,28 @@ const mainDriver = computed(() => {
         </div>
       </div>
 
-      <!-- 保存按钮 -->
-      <div class="flex justify-end pt-4 border-t border-dark-border">
+      <!-- 保存 -->
+      <div class="flex flex-wrap items-center justify-between gap-3 border-t border-dark-border pt-4">
+        <p class="text-xs text-gray-500">
+          保存会写入 UCI 配置、重新生成 NUT 配置文件并重启服务，监控会短暂中断。
+        </p>
         <button
+          type="button"
+          :disabled="saving || loading"
+          class="inline-flex items-center gap-2 rounded-lg bg-accent-cyan px-6 py-2 font-medium text-dark-bg transition-colors hover:bg-cyan-600 disabled:cursor-not-allowed disabled:opacity-50"
           @click="saveConfig"
-          :disabled="saving"
-          class="px-6 py-2 rounded-lg bg-accent-cyan text-dark-bg font-medium hover:bg-cyan-600 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
         >
-          {{ saving ? '保存中...' : '保存并重启服务' }}
+          <span v-if="saving" class="spinner"></span>
+          {{ saving ? '保存中…' : '保存并重启服务' }}
         </button>
       </div>
     </div>
+
+    <ConfirmDialog
+      v-if="confirmState"
+      :options="confirmState"
+      @confirm="settleConfirm(true)"
+      @cancel="settleConfirm(false)"
+    />
   </div>
 </template>

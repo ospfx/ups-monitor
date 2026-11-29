@@ -1,5 +1,5 @@
 import axios from 'axios'
-import type { UPSStatus, UPSVariable, UPSCommand } from '@/types/ups'
+import type { UPSStatus, UPSVariable, UPSCommand, CommandResult } from '@/types/ups'
 
 // Same-origin request to the LuCI-protected JSON endpoint.
 const api = axios.create({
@@ -37,14 +37,27 @@ const mockData: UPSStatus = {
     model: 'Smart-UPS 1500',
     type: 'ups'
   },
+  beeper: {
+    status: 'enabled'
+  },
+  test: {
+    result: 'No test initiated'
+  },
+  alarm: '',
   lastUpdate: Date.now()
 }
 
 const mockCommands: UPSCommand[] = [
-  { name: 'beeper.toggle', description: 'Toggle the UPS beeper' },
+  { name: 'beeper.toggle', description: 'Toggle the beeper' },
+  { name: 'beeper.on', description: 'Turn on the beeper' },
+  { name: 'beeper.off', description: 'Turn off the beeper' },
   { name: 'test.battery.start', description: 'Start a battery test' },
   { name: 'test.battery.start.quick', description: 'Start a quick battery test' },
-  { name: 'test.battery.stop', description: 'Stop the battery test' }
+  { name: 'test.battery.stop', description: 'Stop the battery test' },
+  { name: 'test.panel.start', description: 'Start a front panel test' },
+  { name: 'shutdown.return', description: 'Turn off the load and return when power is back' },
+  { name: 'load.off', description: 'Turn off the load' },
+  { name: 'load.on', description: 'Turn on the load' }
 ]
 
 export const upsApi = {
@@ -86,20 +99,27 @@ export const upsApi = {
     }
   },
 
-  async runCommand(upsName: string = 'ups', command: string): Promise<{ success: boolean; message?: string; error?: string }> {
+  async runCommand(upsName: string = 'ups', command: string): Promise<CommandResult> {
     try {
       const response = await api.get(RUN_COMMAND_URL, {
         params: { ups: upsName, command }
       })
-      if (typeof response.data !== 'object')
+      if (typeof response.data !== 'object' || response.data === null)
         throw new Error('命令执行接口返回格式错误')
-      return response.data
+      return response.data as CommandResult
     } catch (error) {
       if (import.meta.env.DEV) {
         console.warn('Run command API unreachable, simulating success', error)
         return { success: true, message: '命令已执行（模拟）' }
       }
-      throw new Error('执行 UPS 命令失败')
+      const detail = axios.isAxiosError(error)
+        ? error.response
+          ? `HTTP ${error.response.status}`
+          : '网络连接失败'
+        : error instanceof Error
+          ? error.message
+          : '未知错误'
+      throw new Error(`无法执行 UPS 命令（${detail}），请确认已登录 LuCI 且 NUT 服务正常`)
     }
   }
 }
@@ -113,6 +133,19 @@ function normalizeStatus(data: any): UPSStatus {
     ? (data.status as UPSStatus['status'])
     : 'unknown'
   const temperature = Number(data?.battery?.temperature)
+  const rawBeeper = data?.beeper
+  const beeperStatus = typeof rawBeeper === 'string'
+    ? rawBeeper.trim()
+    : typeof rawBeeper?.status === 'string'
+      ? rawBeeper.status.trim()
+      : ''
+  const rawTest = data?.test
+  const testResult = typeof rawTest === 'string'
+    ? rawTest.trim()
+    : typeof rawTest?.result === 'string'
+      ? rawTest.result.trim()
+      : ''
+  const alarm = typeof data?.alarm === 'string' ? data.alarm.trim() : ''
 
   return {
     name: String(data?.name ?? 'ups'),
@@ -139,6 +172,13 @@ function normalizeStatus(data: any): UPSStatus {
       serial: data?.device?.serial ? String(data.device.serial) : undefined,
       type: data?.device?.type ? String(data.device.type) : 'ups'
     },
+    beeper: {
+      status: beeperStatus
+    },
+    test: {
+      result: testResult
+    },
+    alarm,
     lastUpdate: n(data?.lastUpdate, Date.now())
   }
 }

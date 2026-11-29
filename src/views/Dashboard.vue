@@ -11,9 +11,6 @@ import ConfigCard from '@/components/ConfigCard.vue'
 const upsStore = useUPSStore()
 const activeTab = ref<'monitor' | 'config'>('monitor')
 
-// Check if embedded in LuCI
-const isEmbedded = new URLSearchParams(window.location.search).has('embed')
-
 onMounted(() => {
   const upsName = new URLSearchParams(window.location.search).get('ups') || 'ups'
   upsStore.startAutoRefresh(upsName)

@@ -2,6 +2,7 @@ import { defineStore } from 'pinia'
 import { ref, computed } from 'vue'
 import { upsApi } from '@/api/ups'
 import type { UPSStatus } from '@/types/ups'
+import { batteryTestStateOf, beeperStateOf } from '@/utils/upsState'
 
 export const useUPSStore = defineStore('ups', () => {
   const status = ref<UPSStatus | null>(null)
@@ -24,6 +25,11 @@ export const useUPSStore = defineStore('ups', () => {
   const isOnline = computed(() => status.value?.status === 'online')
   const isOnBattery = computed(() => status.value?.status === 'onbatt')
 
+  // 蜂鸣器 / 电池测试状态（后端字段缺失时统一为 unknown）
+  const beeperState = computed(() => beeperStateOf(status.value))
+  const batteryTestState = computed(() => batteryTestStateOf(status.value))
+  const isBatteryTestInProgress = computed(() => batteryTestState.value === 'in_progress')
+
   // 获取UPS状态
   async function fetchStatus(upsName: string = 'ups') {
     loading.value = true
@@ -43,9 +49,9 @@ export const useUPSStore = defineStore('ups', () => {
     if (refreshTimer) {
       clearInterval(refreshTimer)
     }
-    
+
     fetchStatus(upsName)
-    
+
     if (autoRefresh.value) {
       refreshTimer = window.setInterval(() => {
         fetchStatus(upsName)
@@ -80,6 +86,9 @@ export const useUPSStore = defineStore('ups', () => {
     batteryStatus,
     isOnline,
     isOnBattery,
+    beeperState,
+    batteryTestState,
+    isBatteryTestInProgress,
     fetchStatus,
     startAutoRefresh,
     stopAutoRefresh,

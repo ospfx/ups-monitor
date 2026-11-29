@@ -13,12 +13,16 @@ body {
   .card {
     @apply bg-dark-surface border border-dark-border rounded-lg p-4;
   }
-  
+
   .stat-card {
     @apply card hover:border-accent-cyan transition-colors duration-200;
   }
-  
+
   .btn-primary {
     @apply bg-accent-orange text-white px-4 py-2 rounded-lg hover:bg-opacity-90 transition-all;
+  }
+
+  .spinner {
+    @apply inline-block h-4 w-4 shrink-0 animate-spin rounded-full border-2 border-gray-600 border-t-white align-middle;
   }
 }
