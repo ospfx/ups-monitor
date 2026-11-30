@@ -188,97 +188,6 @@ function get_commands(name) {
 // NUT account used for instant commands. The stock nut_server schema keeps
 // the credentials in a 'user' section; prefer the one named 'admin' (or whose
 // username is 'admin') and fall back to the first configured user.
-function nut_credentials() {
-	let reference = null;
-	let fallback = null;
-
-	for (let section in uci_sections()) {
-		if (section.type != 'user')
-			continue;
-
-		let username = uci_get('nut_server', section.ref, 'username') || section.ref;
-
-		if (username == 'admin' || section.ref == 'admin')
-			reference = section.ref;
-		else if (fallback == null)
-			fallback = section.ref;
-	}
-
-	if (reference == null)
-		reference = fallback;
-
-	let username = '';
-	let password = '';
-
-	if (reference != null) {
-		username = uci_get('nut_server', reference, 'username') || reference;
-		password = uci_get('nut_server', reference, 'password') || '';
-	}
-
-	return {
-		username: length(username) ? username : 'admin',
-		password: length(password) ? password : 'admin'
-	};
-}
-
-function run_command(name, command) {
-	name = normalize_name(name);
-	
-	if (!match(command ?? '', /^[a-zA-Z0-9._-]+$/))
-		return { success: false, error: 'Invalid command name' };
-
-	let credentials = nut_credentials();
-	
-	let handle = fs.popen(sprintf('/usr/bin/upscmd -u %s -p %s %s %s 2>&1', shell_quote(credentials.username), shell_quote(credentials.password), name, command));
-	
-	if (!handle)
-		return { success: false, error: 'Failed to execute command' };
-	
-	let output = handle.read('all');
-	let exit_code = handle.close();
-	
-	if (exit_code == 0)
-		return { success: true, message: trim(output) };
-	else
-		return { success: false, error: trim(output) };
-}
-
-function action_commands() {
-	let query = http.getenv('QUERY_STRING') ?? '';
-	let name = DEFAULT_UPS;
-	
-	for (let part in split(query, '&')) {
-		let pair = split(part, '=');
-		
-		if (pair[0] == 'ups' && length(pair[1])) {
-			name = pair[1];
-			break;
-		}
-	}
-	
-	http.prepare_content('application/json; charset=UTF-8');
-	http.write_json({ commands: get_commands(name) });
-}
-
-function action_run_command() {
-	let query = http.getenv('QUERY_STRING') ?? '';
-	let name = DEFAULT_UPS;
-	let command = '';
-	
-	for (let part in split(query, '&')) {
-		let pair = split(part, '=');
-		
-		if (pair[0] == 'ups' && length(pair[1]))
-			name = pair[1];
-		else if (pair[0] == 'command' && length(pair[1]))
-			command = pair[1];
-	}
-	
-	http.prepare_content('application/json; charset=UTF-8');
-	http.write_json(run_command(name, command));
-}
-
-
 function uci_get(config, section, option) {
 	let handle = fs.popen(sprintf("uci -q get '%s.%s.%s' 2>/dev/null", config, section, option));
 
@@ -371,6 +280,97 @@ function parse_port(value) {
 
 	return int(str);
 }
+
+function nut_credentials() {
+	let reference = null;
+	let fallback = null;
+
+	for (let section in uci_sections()) {
+		if (section.type != 'user')
+			continue;
+
+		let username = uci_get('nut_server', section.ref, 'username') || section.ref;
+
+		if (username == 'admin' || section.ref == 'admin')
+			reference = section.ref;
+		else if (fallback == null)
+			fallback = section.ref;
+	}
+
+	if (reference == null)
+		reference = fallback;
+
+	let username = '';
+	let password = '';
+
+	if (reference != null) {
+		username = uci_get('nut_server', reference, 'username') || reference;
+		password = uci_get('nut_server', reference, 'password') || '';
+	}
+
+	return {
+		username: length(username) ? username : 'admin',
+		password: length(password) ? password : 'admin'
+	};
+}
+
+function run_command(name, command) {
+	name = normalize_name(name);
+	
+	if (!match(command ?? '', /^[a-zA-Z0-9._-]+$/))
+		return { success: false, error: 'Invalid command name' };
+
+	let credentials = nut_credentials();
+	
+	let handle = fs.popen(sprintf('/usr/bin/upscmd -u %s -p %s %s %s 2>&1', shell_quote(credentials.username), shell_quote(credentials.password), name, command));
+	
+	if (!handle)
+		return { success: false, error: 'Failed to execute command' };
+	
+	let output = handle.read('all');
+	let exit_code = handle.close();
+	
+	if (exit_code == 0)
+		return { success: true, message: trim(output) };
+	else
+		return { success: false, error: trim(output) };
+}
+
+function action_commands() {
+	let query = http.getenv('QUERY_STRING') ?? '';
+	let name = DEFAULT_UPS;
+	
+	for (let part in split(query, '&')) {
+		let pair = split(part, '=');
+		
+		if (pair[0] == 'ups' && length(pair[1])) {
+			name = pair[1];
+			break;
+		}
+	}
+	
+	http.prepare_content('application/json; charset=UTF-8');
+	http.write_json({ commands: get_commands(name) });
+}
+
+function action_run_command() {
+	let query = http.getenv('QUERY_STRING') ?? '';
+	let name = DEFAULT_UPS;
+	let command = '';
+	
+	for (let part in split(query, '&')) {
+		let pair = split(part, '=');
+		
+		if (pair[0] == 'ups' && length(pair[1]))
+			name = pair[1];
+		else if (pair[0] == 'command' && length(pair[1]))
+			command = pair[1];
+	}
+	
+	http.prepare_content('application/json; charset=UTF-8');
+	http.write_json(run_command(name, command));
+}
+
 
 const DISCHARGE_CONFIG = 'ups_monitor';
 const DISCHARGE_SECTION = 'discharge';
