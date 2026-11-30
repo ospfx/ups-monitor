@@ -97,5 +97,70 @@
 				"cookie:sysauth_http"
 			]
 		}
+	},
+	"admin/services/ups-monitor/run-discharge": {
+		"action": {
+			"type": "function",
+			"module": "luci.controller.ups_monitor",
+			"function": "action_run_discharge"
+		},
+		"auth": {
+			"methods": [
+				"cookie:sysauth_https",
+				"cookie:sysauth_http"
+			]
+		}
+	},
+	"admin/services/ups-monitor/capacity-start": {
+		"action": {
+			"type": "function",
+			"module": "luci.controller.ups_monitor",
+			"function": "action_capacity_start"
+		},
+		"auth": {
+			"methods": [
+				"cookie:sysauth_https",
+				"cookie:sysauth_http"
+			]
+		}
+	},
+	"admin/services/ups-monitor/capacity-stop": {
+		"action": {
+			"type": "function",
+			"module": "luci.controller.ups_monitor",
+			"function": "action_capacity_stop"
+		},
+		"auth": {
+			"methods": [
+				"cookie:sysauth_https",
+				"cookie:sysauth_http"
+			]
+		}
+	},
+	"admin/services/ups-monitor/capacity-history": {
+		"action": {
+			"type": "function",
+			"module": "luci.controller.ups_monitor",
+			"function": "action_capacity_history"
+		},
+		"auth": {
+			"methods": [
+				"cookie:sysauth_https",
+				"cookie:sysauth_http"
+			]
+		}
+	},
+	"admin/services/ups-monitor/capacity-clear": {
+		"action": {
+			"type": "function",
+			"module": "luci.controller.ups_monitor",
+			"function": "action_capacity_clear"
+		},
+		"auth": {
+			"methods": [
+				"cookie:sysauth_https",
+				"cookie:sysauth_http"
+			]
+		}
 	}
 }

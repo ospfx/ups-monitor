@@ -87,6 +87,16 @@
 
 ## 版本历史
 
+### v1.4.2 (2026-11-30)
+- 新增「周期性电池自检（浅测）」：默认关闭、90 天周期、03:00 低负载时段检查；只允许 quick/start 浅测，deep 永不进调度；市电在线 + 电量门槛 + 超时/低压自动 stop；可「立即执行一次」
+- 新增「手动电池容量评估记录」：输入负载功率/标称容量/效率，记录起止时间、电压、电量，估算输出 Wh、电池 Wh、容量 Ah 及标称达成率（估算值，非 UPS 原生容量）
+- 电池测试能力检测：驱动不支持 ups.test.result 时显示“不支持上报”并给出明确提示，不再误显示“未知”；数据接口增加 test.supported / beeper.supported / statusRaw
+- run_command 改为读取 nut_server 中 admin 用户的凭据，不再写死 admin/admin
+- prerm 卸载时清理 USB hotplug 与周期自检服务
+- 简单模式修改 UPS 名称时删除旧 section，避免残留
+- 修复 ucode 正则字符类内使用 \[ \] 导致保存配置被误判为 “Invalid driver section name / Invalid upsd listen address” 的问题（v1.4.1 也存在）
+- ups_monitor 配置不再作为普通文件直接安装到 /etc/config，改为仅安装默认副本并由 postinst 在缺失时创建，升级不覆盖用户设置
+
 ### v1.4.1 (2026-11-30)
 - 修复安装后 `/etc/hotplug.d/usb/20-nut-ups` 里的 `$ACTION`/`$PRODUCT`/`$dev` 被 make 展开吃掉的问题（Makefile 中改用 `$$` 转义）
 - 修复默认 `/etc/config/nut_server` 不生效：仅在缺少 `config driver` 段时合并默认配置，不覆盖已有配置

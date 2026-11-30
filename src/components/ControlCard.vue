@@ -1,8 +1,8 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { useUPSStore } from '@/stores/ups'
-import { upsApi } from '@/api/ups'
-import type { UPSCommand } from '@/types/ups'
+import { capacityApi, upsApi } from '@/api/ups'
+import type { CapacityRecord, CapacityState, UPSCommand } from '@/types/ups'
 import type { FeedbackMessage } from '@/types/ui'
 import ConfirmDialog from '@/components/ConfirmDialog.vue'
 import FeedbackBanner from '@/components/FeedbackBanner.vue'
@@ -41,6 +41,15 @@ const commandsError = ref('')
 const executing = ref<string | null>(null)
 const message = ref<FeedbackMessage | null>(null)
 
+/* 电池容量评估（手动记录，不触发任何放电命令） */
+const capacity = ref<CapacityState>({ active: null, history: [] })
+const capacityLoading = ref(false)
+const capacityBusy = ref(false)
+const capacityMessage = ref<FeedbackMessage | null>(null)
+const capacityForm = ref({ load_w: 0, nominal_ah: 0, nominal_wh: 0, efficiency: 90 })
+const nowTick = ref(Date.now())
+let capacityTimer: number | null = null
+
 const queryUpsName = new URLSearchParams(window.location.search).get('ups') || 'ups'
 const upsName = computed(() => upsStore.status?.name || queryUpsName)
 
@@ -50,6 +59,19 @@ const batteryTestState = computed(() => batteryTestStateOf(upsStore.status))
 const batteryTest = computed(() => batteryTestMeta(batteryTestState.value))
 const testInProgress = computed(() => batteryTestState.value === 'in_progress')
 const alarm = computed(() => (upsStore.status?.alarm ?? '').trim())
+/** 驱动未提供 ups.test.result：测试结果无法回读 */
+const testReportingUnsupported = computed(() => upsStore.status?.test?.supported === false)
+
+const capacityActive = computed(() => capacity.value.active)
+const capacityHistory = computed(() => capacity.value.history)
+const capacityElapsed = computed(() => {
+  const active = capacityActive.value
+  if (!active) return 0
+  return Math.max(0, Math.floor(nowTick.value / 1000) - active.start_ts)
+})
+const capacityElapsedText = computed(() => formatDuration(capacityElapsed.value))
+const capacityCurrentVoltage = computed(() => upsStore.status?.battery.voltage ?? 0)
+const capacityCurrentCharge = computed(() => upsStore.status?.battery.charge ?? 0)
 
 const busy = computed(() => executing.value !== null)
 const commandNames = computed(() => new Set(commands.value.map((command) => command.name)))
@@ -99,7 +121,14 @@ const beeperActionHint = computed(() => {
 const refreshDisabled = computed(() => refreshing.value || busy.value)
 
 onMounted(async () => {
-  await loadCommands()
+  await Promise.all([ loadCommands(), loadCapacity() ])
+})
+
+onUnmounted(() => {
+  if (capacityTimer !== null) {
+    window.clearInterval(capacityTimer)
+    capacityTimer = null
+  }
 })
 
 async function loadCommands() {
@@ -185,6 +214,8 @@ function buildCommandFeedback(
 ): FeedbackMessage {
   const changes = describeStatusChanges(before, after)
   const backend = readableBackendMessage(resultMessage)
+  // 驱动未提供 ups.test.result：命令发送后无法回读测试结果
+  const testReportingUnsupported = after?.testSupported === false
 
   if (commandName === BEEPER_COMMAND) {
     if (!after) {
@@ -235,6 +266,17 @@ function buildCommandFeedback(
     }
     const meta = batteryTestMeta(after.test)
     const otherChanges = changesExcept(changes, '电池测试：')
+    if (testReportingUnsupported && after.test !== 'in_progress') {
+      return {
+        type: 'info',
+        title: `${label}命令已发送（无法确认结果）`,
+        lines: [
+          '命令已发送，但该 UPS 不支持上报测试结果，无法确认是否完成；可用「停止测试」终止',
+          ...(backend ? [backend] : []),
+          ...otherChanges
+        ]
+      }
+    }
     switch (after.test) {
       case 'in_progress':
         return {
@@ -297,6 +339,17 @@ function buildCommandFeedback(
         title: '停止命令已发送，但测试仍在进行中',
         lines: [
           '请稍后刷新确认；部分 UPS 需要等待当前测试步骤结束后才能停止。',
+          ...(backend ? [backend] : []),
+          ...otherChanges
+        ]
+      }
+    }
+    if (testReportingUnsupported) {
+      return {
+        type: 'info',
+        title: '停止命令已发送（无法确认结果）',
+        lines: [
+          '该 UPS 不支持上报测试结果，无法确认测试是否已停止；若仍在放电，请稍后再点一次「停止测试」。',
           ...(backend ? [backend] : []),
           ...otherChanges
         ]
@@ -425,6 +478,235 @@ async function runExtraCommand(command: CommandView): Promise<void> {
     }
   }
   await executeCommand(command.name, command.title, confirmOptions)
+}
+
+/* ------------------------------------------------------------------ */
+/* 电池容量评估（手动）                                                  */
+/* ------------------------------------------------------------------ */
+
+function formatNumber(value: number, digits = 2): string {
+  if (!Number.isFinite(value)) return '—'
+  return value.toFixed(digits)
+}
+
+function formatDuration(seconds: number): string {
+  const total = Math.max(0, Math.round(seconds))
+  const hours = Math.floor(total / 3600)
+  const minutes = Math.floor((total % 3600) / 60)
+  const rest = total % 60
+  if (hours > 0) return `${hours} 小时 ${minutes} 分`
+  if (minutes > 0) return `${minutes} 分 ${rest} 秒`
+  return `${rest} 秒`
+}
+
+function formatDateTime(epochSeconds: number): string {
+  if (!Number.isFinite(epochSeconds) || epochSeconds <= 0) return '—'
+  return new Date(epochSeconds * 1000).toLocaleString('zh-CN', { hour12: false })
+}
+
+function formatPercent(value: number): string {
+  if (!Number.isFinite(value) || value <= 0) return '—'
+  return `${value.toFixed(1)}%`
+}
+
+function syncCapacityTimer(): void {
+  if (capacityActive.value && capacityTimer === null) {
+    capacityTimer = window.setInterval(() => {
+      nowTick.value = Date.now()
+    }, 1000)
+    return
+  }
+  if (!capacityActive.value && capacityTimer !== null) {
+    window.clearInterval(capacityTimer)
+    capacityTimer = null
+  }
+}
+
+async function loadCapacity(): Promise<void> {
+  if (capacityLoading.value) return
+  capacityLoading.value = true
+  try {
+    capacity.value = await capacityApi.getState()
+    nowTick.value = Date.now()
+    syncCapacityTimer()
+  } catch (error) {
+    capacityMessage.value = {
+      type: 'error',
+      title: '无法读取容量记录',
+      lines: [error instanceof Error ? error.message : '未知错误，请稍后重试。']
+    }
+  } finally {
+    capacityLoading.value = false
+  }
+}
+
+async function startCapacity(): Promise<void> {
+  if (capacityBusy.value || capacityActive.value) return
+
+  const load = Number(capacityForm.value.load_w)
+  if (!Number.isFinite(load) || load < 1 || load > 10000) {
+    capacityMessage.value = {
+      type: 'warning',
+      title: '负载功率无效',
+      lines: ['请填写 1-10000 W 之间的实际负载功率（估算值取决于该数值）。']
+    }
+    return
+  }
+
+  const efficiency = Number(capacityForm.value.efficiency)
+  if (!Number.isFinite(efficiency) || efficiency < 50 || efficiency > 100) {
+    capacityMessage.value = {
+      type: 'warning',
+      title: '逆变效率无效',
+      lines: ['请填写 50-100 % 之间的逆变效率，通常取 85-90。']
+    }
+    return
+  }
+
+  const confirmed = await askConfirm({
+    title: '开始记录电池容量评估？',
+    message: '开始记录只读取 UPS 当前电压与电量并开始计时，不会发送任何放电命令。',
+    details: [
+      '请先手动让 UPS 进入放电状态（深度电池测试或断市电放电）',
+      `按负载 ${load} W、逆变效率 ${efficiency}% 估算电池能量`,
+      '放电期间请人工看护，电量过低时请立即手动停止测试'
+    ],
+    confirmText: '开始记录'
+  })
+  if (!confirmed) return
+
+  capacityBusy.value = true
+  capacityMessage.value = { type: 'info', title: '正在开始记录…', lines: ['正在读取 UPS 电压与电量。'] }
+  try {
+    const result = await capacityApi.start(
+      {
+        load_w: load,
+        nominal_ah: Number(capacityForm.value.nominal_ah) || 0,
+        nominal_wh: Number(capacityForm.value.nominal_wh) || 0,
+        efficiency
+      },
+      upsName.value
+    )
+    if (!result.success) {
+      capacityMessage.value = {
+        type: 'error',
+        title: '开始记录失败',
+        lines: [result.error ?? '请确认 UPS 状态正常后重试。']
+      }
+      return
+    }
+    await loadCapacity()
+    capacityMessage.value = {
+      type: 'success',
+      title: '已开始记录',
+      lines: [
+        '放电结束后点击「结束记录」，即可得到本次估算容量。',
+        '记录不会自动启停放电，安全性由你手动控制。'
+      ]
+    }
+  } catch (error) {
+    capacityMessage.value = {
+      type: 'error',
+      title: '开始记录失败',
+      lines: [error instanceof Error ? error.message : '未知错误，请稍后重试。']
+    }
+  } finally {
+    capacityBusy.value = false
+  }
+}
+
+async function stopCapacity(): Promise<void> {
+  if (capacityBusy.value || !capacityActive.value) return
+
+  const confirmed = await askConfirm({
+    title: '结束记录并计算容量？',
+    message: '将读取当前电压与电量，生成一条容量评估记录。',
+    details: [
+      '计算假设负载恒定、逆变效率为估算值',
+      `本次已记录 ${capacityElapsedText.value}`,
+      '记录会保留在历史列表（最多 20 条）'
+    ],
+    confirmText: '结束记录'
+  })
+  if (!confirmed) return
+
+  capacityBusy.value = true
+  capacityMessage.value = { type: 'info', title: '正在结束记录…', lines: ['正在读取 UPS 电压与电量。'] }
+  try {
+    const result = await capacityApi.stop()
+    if (!result.success) {
+      capacityMessage.value = {
+        type: 'error',
+        title: '结束记录失败',
+        lines: [result.error ?? '请确认 UPS 状态正常后重试。']
+      }
+      return
+    }
+    await loadCapacity()
+    const record = result.record
+    capacityMessage.value = record
+      ? {
+          type: 'success',
+          title: '容量评估已完成',
+          lines: [
+            `放电时长：${formatDuration(record.duration_s)}`,
+            `输出能量：${formatNumber(record.output_wh)} Wh（估算电池能量 ${formatNumber(record.battery_wh)} Wh）`,
+            `平均电压：${formatNumber(record.avg_voltage, 2)} V`,
+            `估算容量：${formatNumber(record.capacity_ah, 2)} Ah`,
+            `对标称容量：${formatPercent(record.percent_ah || record.percent_wh)}`,
+            '结果基于恒定负载与效率假设，仅用于横向对比，不是 UPS 原生容量。'
+          ]
+        }
+      : { type: 'success', title: '容量评估已完成', lines: ['请在下方历史记录中查看结果。'] }
+  } catch (error) {
+    capacityMessage.value = {
+      type: 'error',
+      title: '结束记录失败',
+      lines: [error instanceof Error ? error.message : '未知错误，请稍后重试。']
+    }
+  } finally {
+    capacityBusy.value = false
+  }
+}
+
+async function clearCapacityHistory(): Promise<void> {
+  if (capacityBusy.value || capacityHistory.value.length === 0) return
+  const confirmed = await askConfirm({
+    title: '清空容量评估历史？',
+    message: `将删除 ${capacityHistory.value.length} 条历史记录，此操作不可撤销。`,
+    details: ['正在进行的记录不会被删除'],
+    confirmText: '清空历史',
+    danger: true
+  })
+  if (!confirmed) return
+
+  capacityBusy.value = true
+  try {
+    const result = await capacityApi.clear()
+    if (!result.success) {
+      capacityMessage.value = {
+        type: 'error',
+        title: '清空历史失败',
+        lines: [result.error ?? '请稍后重试。']
+      }
+      return
+    }
+    await loadCapacity()
+    capacityMessage.value = { type: 'success', title: '历史记录已清空', lines: [] }
+  } catch (error) {
+    capacityMessage.value = {
+      type: 'error',
+      title: '清空历史失败',
+      lines: [error instanceof Error ? error.message : '未知错误，请稍后重试。']
+    }
+  } finally {
+    capacityBusy.value = false
+  }
+}
+
+function capacityRecordLine(record: CapacityRecord): string {
+  const percent = formatPercent(record.percent_ah || record.percent_wh)
+  return `${formatDateTime(record.start_ts)} · ${formatDuration(record.duration_s)} · ${formatNumber(record.battery_wh)} Wh · ${formatNumber(record.capacity_ah, 2)} Ah${percent === '—' ? '' : ` · ${percent}`}`
 }
 </script>
 
@@ -615,9 +897,176 @@ async function runExtraCommand(command: CommandView): Promise<void> {
       <p v-if="commandsReady && unsupportedTestCommands.length > 0" class="mt-2 text-[11px] text-yellow-400/80">
         当前 UPS 不支持：{{ unsupportedTestCommands.join('、') }}，对应按钮已禁用。
       </p>
+      <p v-if="testReportingUnsupported" class="mt-2 text-[11px] text-gray-500">
+        该 UPS 驱动未提供测试结果回读（ups.test.result），测试期间状态可能一直显示“市电正常”，
+        无法自动判断通过/失败；可用「停止电池测试」确保测试结束。
+      </p>
       <p class="mt-2 text-[11px] text-gray-500">
         完整测试会放电，请确认电池健康且所连设备可承受短时断电风险；测试进行中可随时停止。
       </p>
+      <p class="mt-1 text-[11px] text-gray-500">
+        深度放电（test.battery.start.deep）仅用于手动维护，建议每年 1-2 次且全程有人看护，系统不会自动执行。
+      </p>
+    </section>
+
+    <!-- 电池容量评估（手动，仅记录数据） -->
+    <section class="mt-3 rounded-lg border border-dark-border bg-gray-800/30 p-3">
+      <div class="mb-2 flex flex-wrap items-center justify-between gap-2">
+        <div class="flex items-center gap-2">
+          <span aria-hidden="true">📊</span>
+          <h4 class="text-sm font-medium text-gray-200">电池容量评估（手动）</h4>
+        </div>
+        <span
+          v-if="capacityActive"
+          class="inline-flex items-center gap-1 rounded-full border border-cyan-500/40 bg-cyan-500/10 px-2 py-0.5 text-[11px] text-accent-cyan"
+        >
+          <span class="h-1.5 w-1.5 rounded-full bg-accent-cyan animate-pulse"></span>
+          记录中 {{ capacityElapsedText }}
+        </span>
+        <button
+          v-else
+          type="button"
+          :disabled="capacityLoading"
+          class="text-[11px] text-accent-cyan transition-colors hover:text-cyan-300 disabled:cursor-not-allowed disabled:opacity-50"
+          @click="loadCapacity"
+        >
+          {{ capacityLoading ? '读取中…' : '刷新记录' }}
+        </button>
+      </div>
+
+      <p class="text-[11px] leading-relaxed text-gray-500">
+        先用「更多命令」里的深度电池测试（test.battery.start.deep）手动放电，或直接断开市电放电；放电开始后点「开始记录」，
+        结束放电前点「结束记录」。结果是按负载与逆变效率估算的容量，不是 UPS 原生容量；本功能不会自动开始或停止放电。
+      </p>
+
+      <div v-if="!capacityActive" class="mt-2 grid grid-cols-2 gap-2 md:grid-cols-4">
+        <label class="block">
+          <span class="mb-1 block text-[11px] text-gray-400">负载功率（W）*</span>
+          <input
+            v-model.number="capacityForm.load_w"
+            type="number"
+            min="1"
+            max="10000"
+            placeholder="例如 300"
+            class="w-full rounded border border-gray-600 bg-gray-800 px-2 py-1 text-sm text-white focus:border-accent-cyan focus:outline-none"
+          />
+        </label>
+        <label class="block">
+          <span class="mb-1 block text-[11px] text-gray-400">标称容量（Ah）</span>
+          <input
+            v-model.number="capacityForm.nominal_ah"
+            type="number"
+            min="0"
+            step="0.1"
+            placeholder="可选"
+            class="w-full rounded border border-gray-600 bg-gray-800 px-2 py-1 text-sm text-white focus:border-accent-cyan focus:outline-none"
+          />
+        </label>
+        <label class="block">
+          <span class="mb-1 block text-[11px] text-gray-400">标称能量（Wh）</span>
+          <input
+            v-model.number="capacityForm.nominal_wh"
+            type="number"
+            min="0"
+            step="1"
+            placeholder="可选"
+            class="w-full rounded border border-gray-600 bg-gray-800 px-2 py-1 text-sm text-white focus:border-accent-cyan focus:outline-none"
+          />
+        </label>
+        <label class="block">
+          <span class="mb-1 block text-[11px] text-gray-400">逆变效率（%）</span>
+          <input
+            v-model.number="capacityForm.efficiency"
+            type="number"
+            min="50"
+            max="100"
+            class="w-full rounded border border-gray-600 bg-gray-800 px-2 py-1 text-sm text-white focus:border-accent-cyan focus:outline-none"
+          />
+        </label>
+      </div>
+
+      <div v-else class="mt-2 grid grid-cols-2 gap-2 text-[11px] md:grid-cols-4">
+        <div class="rounded border border-dark-border bg-dark-surface px-2 py-1.5">
+          <div class="text-gray-500">开始时间</div>
+          <div class="text-gray-200">{{ formatDateTime(capacityActive.start_ts) }}</div>
+        </div>
+        <div class="rounded border border-dark-border bg-dark-surface px-2 py-1.5">
+          <div class="text-gray-500">起始电压 / 电量</div>
+          <div class="text-gray-200">
+            {{ formatNumber(capacityActive.start_voltage, 2) }} V / {{ formatNumber(capacityActive.start_charge, 0) }}%
+          </div>
+        </div>
+        <div class="rounded border border-dark-border bg-dark-surface px-2 py-1.5">
+          <div class="text-gray-500">当前电压 / 电量</div>
+          <div class="text-gray-200">
+            {{ formatNumber(capacityCurrentVoltage, 2) }} V / {{ formatNumber(capacityCurrentCharge, 0) }}%
+          </div>
+        </div>
+        <div class="rounded border border-dark-border bg-dark-surface px-2 py-1.5">
+          <div class="text-gray-500">估算参数</div>
+          <div class="text-gray-200">
+            {{ formatNumber(capacityActive.load_w, 0) }} W · 效率 {{ formatNumber(capacityActive.efficiency, 0) }}%
+          </div>
+        </div>
+      </div>
+
+      <div class="mt-2 flex flex-wrap items-center gap-2">
+        <button
+          v-if="!capacityActive"
+          type="button"
+          :disabled="capacityBusy"
+          class="inline-flex items-center gap-1.5 rounded-lg border border-accent-cyan/50 bg-cyan-500/10 px-3 py-1.5 text-xs text-accent-cyan transition-colors hover:bg-cyan-500/20 disabled:cursor-not-allowed disabled:opacity-50"
+          @click="startCapacity"
+        >
+          <span v-if="capacityBusy" class="spinner"></span>
+          开始记录
+        </button>
+        <button
+          v-else
+          type="button"
+          :disabled="capacityBusy"
+          class="inline-flex items-center gap-1.5 rounded-lg border border-orange-500/60 bg-orange-500/10 px-3 py-1.5 text-xs text-orange-300 transition-colors hover:bg-orange-500/20 disabled:cursor-not-allowed disabled:opacity-50"
+          @click="stopCapacity"
+        >
+          <span v-if="capacityBusy" class="spinner"></span>
+          结束记录并计算
+        </button>
+        <span class="text-[11px] text-gray-500">只记录数据，不发送放电/停止命令。</span>
+      </div>
+
+      <FeedbackBanner
+        v-if="capacityMessage"
+        :message="capacityMessage"
+        class="mt-2"
+        @dismiss="capacityMessage = null"
+      />
+
+      <div v-if="capacityHistory.length > 0" class="mt-3 rounded-lg border border-dark-border bg-dark-surface/60 p-2">
+        <div class="mb-1.5 flex items-center justify-between gap-2">
+          <span class="text-[11px] text-gray-400">历史记录（{{ capacityHistory.length }}，最多 20 条）</span>
+          <button
+            type="button"
+            :disabled="capacityBusy"
+            class="text-[11px] text-gray-500 transition-colors hover:text-red-400 disabled:cursor-not-allowed disabled:opacity-50"
+            @click="clearCapacityHistory"
+          >
+            清空历史
+          </button>
+        </div>
+        <div class="space-y-1">
+          <div
+            v-for="record in capacityHistory"
+            :key="record.start_ts"
+            class="rounded bg-gray-800/60 px-2 py-1 text-[11px] text-gray-300"
+          >
+            {{ capacityRecordLine(record) }}
+          </div>
+        </div>
+        <p class="mt-1 text-[10px] text-gray-500">
+          Wh / Ah 为按恒定负载与逆变效率估算的电池能量与容量；百分比只在填写标称值后显示。
+        </p>
+      </div>
+      <p v-else-if="!capacityLoading" class="mt-2 text-[11px] text-gray-500">暂无容量评估记录。</p>
     </section>
 
     <!-- 更多命令 -->

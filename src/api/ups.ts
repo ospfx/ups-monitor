@@ -1,5 +1,14 @@
 import axios from 'axios'
-import type { UPSStatus, UPSVariable, UPSCommand, CommandResult } from '@/types/ups'
+import type {
+  CapacityActive,
+  CapacityRecord,
+  CapacityStartInput,
+  CapacityState,
+  CommandResult,
+  UPSCommand,
+  UPSStatus,
+  UPSVariable
+} from '@/types/ups'
 
 // Same-origin request to the LuCI-protected JSON endpoint.
 const api = axios.create({
@@ -38,11 +47,14 @@ const mockData: UPSStatus = {
     type: 'ups'
   },
   beeper: {
-    status: 'enabled'
+    status: 'enabled',
+    supported: true
   },
   test: {
-    result: 'No test initiated'
+    result: 'No test initiated',
+    supported: true
   },
+  statusRaw: 'OL',
   alarm: '',
   lastUpdate: Date.now()
 }
@@ -145,6 +157,24 @@ function normalizeStatus(data: any): UPSStatus {
     : typeof rawTest?.result === 'string'
       ? rawTest.result.trim()
       : ''
+  // 后端用 upsc 的退出码判断变量是否受支持，这里兼容 boolean/数字/字符串
+  const flag = (value: unknown): boolean | undefined => {
+    if (typeof value === 'boolean') return value
+    if (typeof value === 'number') return value !== 0
+    if (typeof value === 'string') {
+      const lower = value.trim().toLowerCase()
+      if (lower === '1' || lower === 'true' || lower === 'yes') return true
+      if (lower === '0' || lower === 'false' || lower === 'no') return false
+    }
+    return undefined
+  }
+  const beeperSupported = typeof rawBeeper === 'object' && rawBeeper !== null
+    ? flag((rawBeeper as { supported?: unknown }).supported)
+    : undefined
+  const testSupported = typeof rawTest === 'object' && rawTest !== null
+    ? flag((rawTest as { supported?: unknown }).supported)
+    : undefined
+  const statusRaw = typeof data?.statusRaw === 'string' ? data.statusRaw.trim() : ''
   const alarm = typeof data?.alarm === 'string' ? data.alarm.trim() : ''
 
   return {
@@ -173,11 +203,14 @@ function normalizeStatus(data: any): UPSStatus {
       type: data?.device?.type ? String(data.device.type) : 'ups'
     },
     beeper: {
-      status: beeperStatus
+      status: beeperStatus,
+      supported: beeperSupported
     },
     test: {
-      result: testResult
+      result: testResult,
+      supported: testSupported
     },
+    statusRaw,
     alarm,
     lastUpdate: n(data?.lastUpdate, Date.now())
   }
@@ -187,6 +220,11 @@ const GET_CONFIG_URL = '/cgi-bin/luci/admin/services/ups-monitor/get-config'
 const SAVE_CONFIG_URL = '/cgi-bin/luci/admin/services/ups-monitor/save-config'
 const DETECT_DEVICES_URL = '/cgi-bin/luci/admin/services/ups-monitor/detect-devices'
 const LIST_DRIVERS_URL = '/cgi-bin/luci/admin/services/ups-monitor/list-drivers'
+const RUN_DISCHARGE_URL = '/cgi-bin/luci/admin/services/ups-monitor/run-discharge'
+const CAPACITY_START_URL = '/cgi-bin/luci/admin/services/ups-monitor/capacity-start'
+const CAPACITY_STOP_URL = '/cgi-bin/luci/admin/services/ups-monitor/capacity-stop'
+const CAPACITY_HISTORY_URL = '/cgi-bin/luci/admin/services/ups-monitor/capacity-history'
+const CAPACITY_CLEAR_URL = '/cgi-bin/luci/admin/services/ups-monitor/capacity-clear'
 
 export const configApi = {
   async getConfig(): Promise<any> {
@@ -267,6 +305,178 @@ export const configApi = {
         ]
       }
       throw new Error('获取驱动列表失败')
+    }
+  },
+
+  /** 立即触发一次周期电池自检（后台执行，接口立即返回 accepted） */
+  async runDischarge(): Promise<{ success: boolean; accepted?: boolean; message?: string; error?: string }> {
+    try {
+      const response = await api.get(RUN_DISCHARGE_URL)
+      if (typeof response.data !== 'object' || response.data === null)
+        throw new Error('立即执行接口返回格式错误')
+      return response.data
+    } catch (error) {
+      if (import.meta.env.DEV) {
+        console.warn('Run discharge API unreachable, simulating success', error)
+        return { success: true, accepted: true, message: '已触发（模拟）' }
+      }
+      throw new Error('无法触发电池自检，请确认已登录 LuCI 且服务正常')
+    }
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* 电池容量评估（手动记录，结果为估算值）                                 */
+/* ------------------------------------------------------------------ */
+
+const EMPTY_CAPACITY: CapacityState = { active: null, history: [] }
+
+function capacityNumber(value: unknown): number {
+  const parsed = Number(value)
+  return Number.isFinite(parsed) ? parsed : 0
+}
+
+function normalizeCapacityActive(data: any): CapacityActive | null {
+  if (typeof data !== 'object' || data === null) return null
+  const start = capacityNumber(data.start_ts)
+  if (start <= 0) return null
+  return {
+    start_ts: start,
+    ups: String(data.ups ?? 'ups'),
+    load_w: capacityNumber(data.load_w),
+    efficiency: capacityNumber(data.efficiency),
+    nominal_ah: capacityNumber(data.nominal_ah),
+    nominal_wh: capacityNumber(data.nominal_wh),
+    start_voltage: capacityNumber(data.start_voltage),
+    start_charge: capacityNumber(data.start_charge)
+  }
+}
+
+function normalizeCapacityRecord(data: any): CapacityRecord | null {
+  const base = normalizeCapacityActive(data)
+  if (!base) return null
+  return {
+    ...base,
+    end_ts: capacityNumber(data.end_ts),
+    duration_s: capacityNumber(data.duration_s),
+    end_voltage: capacityNumber(data.end_voltage),
+    end_charge: capacityNumber(data.end_charge),
+    output_wh: capacityNumber(data.output_wh),
+    battery_wh: capacityNumber(data.battery_wh),
+    avg_voltage: capacityNumber(data.avg_voltage),
+    capacity_ah: capacityNumber(data.capacity_ah),
+    percent_ah: capacityNumber(data.percent_ah),
+    percent_wh: capacityNumber(data.percent_wh)
+  }
+}
+
+export const capacityApi = {
+  async getState(): Promise<CapacityState> {
+    try {
+      const response = await api.get(CAPACITY_HISTORY_URL)
+      if (typeof response.data !== 'object' || response.data === null)
+        throw new Error('容量记录接口返回格式错误')
+      return {
+        active: normalizeCapacityActive(response.data.active),
+        history: Array.isArray(response.data.history)
+          ? (response.data.history as unknown[])
+              .map((item) => normalizeCapacityRecord(item))
+              .filter((item): item is CapacityRecord => item !== null)
+          : []
+      }
+    } catch (error) {
+      if (import.meta.env.DEV) {
+        console.warn('Capacity API unreachable, using empty state', error)
+        return EMPTY_CAPACITY
+      }
+      throw new Error('无法读取电池容量记录，请确认已登录 LuCI')
+    }
+  },
+
+  async start(
+    input: CapacityStartInput,
+    upsName = 'ups'
+  ): Promise<{ success: boolean; error?: string; active?: CapacityActive }> {
+    try {
+      const response = await api.post(CAPACITY_START_URL, input, {
+        params: { ups: upsName },
+        headers: { 'Content-Type': 'application/json' }
+      })
+      if (typeof response.data !== 'object' || response.data === null)
+        throw new Error('开始记录接口返回格式错误')
+      const payload = response.data as { success?: boolean; error?: string; active?: any }
+      return {
+        success: payload.success === true,
+        error: payload.error,
+        active: normalizeCapacityActive(payload.active) ?? undefined
+      }
+    } catch (error) {
+      if (import.meta.env.DEV) {
+        console.warn('Capacity start API unreachable, simulating success', error)
+        return {
+          success: true,
+          active: {
+            start_ts: Math.floor(Date.now() / 1000),
+            ups: 'ups',
+            load_w: input.load_w,
+            efficiency: input.efficiency ?? 90,
+            nominal_ah: input.nominal_ah ?? 0,
+            nominal_wh: input.nominal_wh ?? 0,
+            start_voltage: 13.4,
+            start_charge: 100
+          }
+        }
+      }
+      throw new Error('无法开始记录，请确认已登录 LuCI 且 NUT 服务正常')
+    }
+  },
+
+  async stop(): Promise<{ success: boolean; error?: string; record?: CapacityRecord; history?: CapacityRecord[] }> {
+    try {
+      const response = await api.post(
+        CAPACITY_STOP_URL,
+        {},
+        { headers: { 'Content-Type': 'application/json' } }
+      )
+      if (typeof response.data !== 'object' || response.data === null)
+        throw new Error('结束记录接口返回格式错误')
+      const payload = response.data as { success?: boolean; error?: string; record?: any; history?: any[] }
+      return {
+        success: payload.success === true,
+        error: payload.error,
+        record: normalizeCapacityRecord(payload.record) ?? undefined,
+        history: Array.isArray(payload.history)
+          ? (payload.history as unknown[])
+              .map((item) => normalizeCapacityRecord(item))
+              .filter((item): item is CapacityRecord => item !== null)
+          : undefined
+      }
+    } catch (error) {
+      if (import.meta.env.DEV) {
+        console.warn('Capacity stop API unreachable, simulating success', error)
+        return { success: true }
+      }
+      throw new Error('无法结束记录，请确认已登录 LuCI')
+    }
+  },
+
+  async clear(): Promise<{ success: boolean; error?: string }> {
+    try {
+      const response = await api.post(
+        CAPACITY_CLEAR_URL,
+        {},
+        { headers: { 'Content-Type': 'application/json' } }
+      )
+      if (typeof response.data !== 'object' || response.data === null)
+        throw new Error('清空记录接口返回格式错误')
+      const payload = response.data as { success?: boolean; error?: string }
+      return { success: payload.success === true, error: payload.error }
+    } catch (error) {
+      if (import.meta.env.DEV) {
+        console.warn('Capacity clear API unreachable, simulating success', error)
+        return { success: true }
+      }
+      throw new Error('无法清空历史记录，请确认已登录 LuCI')
     }
   }
 }

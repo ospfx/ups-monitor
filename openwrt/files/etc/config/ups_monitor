@@ -1,0 +1,40 @@
+# SPDX-License-Identifier: MIT
+# Default configuration for the periodic battery self-test of
+# luci-app-ups-monitor.
+#
+# The package post-install script only creates this file when it is missing,
+# so user settings survive upgrades.
+#
+# The scheduled maintenance only ever runs a *shallow* battery self-test. A
+# deep discharge (test.battery.start.deep) is never scheduled: it stays a
+# manual, operator supervised action.
+#
+#   enabled       0/1      master switch for the periodic self-test
+#   interval_days 1-3650   days between two self-tests (90 ~ 3 months)
+#   run_hour      0-23     local hour at which a due self-test may start
+#   max_minutes   1-120    how long the self-test is monitored before
+#                          'test.battery.stop' is sent (default 5)
+#   min_charge    50-100   minimum battery charge required to start
+#   stop_charge   20-100   abort the self-test once the charge drops to this
+#                          level
+#   command       -        NUT instant command used for the self-test:
+#                          'test.battery.start.quick' (recommended) or
+#                          'test.battery.start' (deeper, still no discharge)
+#   last_run      epoch    timestamp of the last run (written by
+#                          /usr/lib/ups-monitor/discharge-daemon.sh)
+#   last_result   -        result token of the last run (see the daemon)
+#   dry_run       0/1      test mode: log and record only, never send commands
+#   ups_name      -        NUT UPS name to control
+
+config discharge 'discharge'
+	option enabled '0'
+	option interval_days '90'
+	option run_hour '3'
+	option max_minutes '5'
+	option min_charge '80'
+	option stop_charge '50'
+	option command 'test.battery.start.quick'
+	option last_run '0'
+	option last_result ''
+	option dry_run '0'
+	option ups_name 'ups'

@@ -91,6 +91,15 @@ const BATTERY_TEST_META: Record<BatteryTestState, StateMeta> = {
     textClass: 'text-gray-400',
     dotClass: 'bg-gray-500',
     badgeClass: 'border-gray-600/40 bg-gray-600/10 text-gray-400'
+  },
+  unsupported: {
+    label: '不支持上报',
+    shortLabel: '不支持',
+    icon: '🚫',
+    desc: '该 UPS 驱动未提供测试结果回读',
+    textClass: 'text-gray-400',
+    dotClass: 'bg-gray-500',
+    badgeClass: 'border-gray-600/40 bg-gray-600/10 text-gray-400'
   }
 }
 
@@ -112,10 +121,26 @@ export function beeperStateOf(status: UPSStatus | null | undefined): BeeperState
   return 'unknown'
 }
 
-/** 根据 UPS 状态解析电池测试结果，兼容不同厂商的 result 文案 */
+/**
+ * 根据 UPS 状态解析电池测试结果，兼容不同厂商的 result 文案。
+ *
+ * - ups.status 里的 TEST 标记最可靠：部分驱动（如 blazer_usb）根本不实现
+ *   ups.test.result，但测试时仍会上报 'OL TEST' / 'OB TEST'。
+ * - result 为空且 supported === false 表示驱动未提供该变量，此时结果无法回读，
+ *   返回 'unsupported' 而不是含糊的 'unknown'。
+ */
 export function batteryTestStateOf(status: UPSStatus | null | undefined): BatteryTestState {
+  const rawStatus = status?.statusRaw
+  if (typeof rawStatus === 'string' && /(^|\s)TEST(\s|$)/i.test(rawStatus)) return 'in_progress'
+
+  const supported = status?.test?.supported
   const raw = status?.test?.result
-  if (!raw) return 'unknown'
+
+  if (!raw || !String(raw).trim()) {
+    if (supported === false) return 'unsupported'
+    return 'unknown'
+  }
+
   const value = String(raw).trim().toLowerCase()
   if (value.includes('in progress')) return 'in_progress'
   if (value.includes('failed')) return 'failed'
@@ -198,8 +223,6 @@ const KNOWN_COMMANDS: Record<string, KnownCommand> = {
   'calibrate.stop': { title: '停止电池校准', description: '中止正在进行的电池校准。' },
   'load.off': { title: '立即关闭负载输出', description: '马上切断 UPS 输出供电，所连设备会断电。' },
   'load.off.delay': { title: '延时关闭负载输出', description: '在设定延时后切断 UPS 输出供电。' },
-  'load.on': { title: '开启负载输出', description: '接通 UPS 输出供电（需 UPS 支持）。' },
-  'load.on.delay': { title: '延时开启负载输出', description: '在设定延时后接通 UPS 输出供电。' },
   'shutdown.return': { title: '关闭输出（市电恢复后重启）', description: '切断 UPS 输出，市电恢复后自动重新供电。' },
   'shutdown.stayoff': { title: '关闭输出并保持关闭', description: '切断 UPS 输出且不再自动恢复，需要手动开启。' },
   'shutdown.reboot': { title: '重启 UPS 输出', description: '切断输出后重新接通，所连设备会重启。' },
@@ -474,6 +497,8 @@ export interface ControlSnapshot {
   power: UPSStatus['status']
   beeper: BeeperState
   test: BatteryTestState
+  /** false 表示驱动未提供 ups.test.result，无法确认测试结果 */
+  testSupported?: boolean
   alarm: string
   charge: number
 }
@@ -484,6 +509,7 @@ export function takeSnapshot(status: UPSStatus | null | undefined): ControlSnaps
     power: status.status,
     beeper: beeperStateOf(status),
     test: batteryTestStateOf(status),
+    testSupported: status.test?.supported,
     alarm: (status.alarm ?? '').trim(),
     charge: status.battery.charge
   }
