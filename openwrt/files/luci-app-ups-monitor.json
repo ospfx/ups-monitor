@@ -162,5 +162,135 @@
 				"cookie:sysauth_http"
 			]
 		}
+	},
+	"admin/services/ups-monitor/get-events-config": {
+		"action": {
+			"type": "function",
+			"module": "luci.controller.ups_monitor",
+			"function": "action_get_events_config"
+		},
+		"auth": {
+			"methods": [
+				"cookie:sysauth_https",
+				"cookie:sysauth_http"
+			]
+		}
+	},
+	"admin/services/ups-monitor/save-events-config": {
+		"action": {
+			"type": "function",
+			"module": "luci.controller.ups_monitor",
+			"function": "action_save_events_config"
+		},
+		"auth": {
+			"methods": [
+				"cookie:sysauth_https",
+				"cookie:sysauth_http"
+			]
+		}
+	},
+	"admin/services/ups-monitor/get-hooks": {
+		"action": {
+			"type": "function",
+			"module": "luci.controller.ups_monitor",
+			"function": "action_get_hooks"
+		},
+		"auth": {
+			"methods": [
+				"cookie:sysauth_https",
+				"cookie:sysauth_http"
+			]
+		}
+	},
+	"admin/services/ups-monitor/save-hook": {
+		"action": {
+			"type": "function",
+			"module": "luci.controller.ups_monitor",
+			"function": "action_save_hook"
+		},
+		"auth": {
+			"methods": [
+				"cookie:sysauth_https",
+				"cookie:sysauth_http"
+			]
+		}
+	},
+	"admin/services/ups-monitor/check-hook": {
+		"action": {
+			"type": "function",
+			"module": "luci.controller.ups_monitor",
+			"function": "action_check_hook"
+		},
+		"auth": {
+			"methods": [
+				"cookie:sysauth_https",
+				"cookie:sysauth_http"
+			]
+		}
+	},
+	"admin/services/ups-monitor/events-log": {
+		"action": {
+			"type": "function",
+			"module": "luci.controller.ups_monitor",
+			"function": "action_events_log"
+		},
+		"auth": {
+			"methods": [
+				"cookie:sysauth_https",
+				"cookie:sysauth_http"
+			]
+		}
+	},
+	"admin/services/ups-monitor/get-ssh-key": {
+		"action": {
+			"type": "function",
+			"module": "luci.controller.ups_monitor",
+			"function": "action_get_ssh_key"
+		},
+		"auth": {
+			"methods": [
+				"cookie:sysauth_https",
+				"cookie:sysauth_http"
+			]
+		}
+	},
+	"admin/services/ups-monitor/generate-ssh-key": {
+		"action": {
+			"type": "function",
+			"module": "luci.controller.ups_monitor",
+			"function": "action_generate_ssh_key"
+		},
+		"auth": {
+			"methods": [
+				"cookie:sysauth_https",
+				"cookie:sysauth_http"
+			]
+		}
+	},
+	"admin/services/ups-monitor/upload-ssh-key": {
+		"action": {
+			"type": "function",
+			"module": "luci.controller.ups_monitor",
+			"function": "action_upload_ssh_key"
+		},
+		"auth": {
+			"methods": [
+				"cookie:sysauth_https",
+				"cookie:sysauth_http"
+			]
+		}
+	},
+	"admin/services/ups-monitor/delete-ssh-key": {
+		"action": {
+			"type": "function",
+			"module": "luci.controller.ups_monitor",
+			"function": "action_delete_ssh_key"
+		},
+		"auth": {
+			"methods": [
+				"cookie:sysauth_https",
+				"cookie:sysauth_http"
+			]
+		}
 	}
 }

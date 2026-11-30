@@ -31,9 +31,23 @@ openwrt/                 OpenWrt 打包文件
   files/usr/lib/nut/uci-to-nut.sh  UCI -> /var/etc/nut/*.conf 转换（stock init 脚本的兜底）
   files/view/dashboard.js          LuCI 页面，内嵌 /ups/ 面板
   files/luci-app-ups-monitor.json  LuCI 菜单/路由定义
+  files/etc/init.d/ups-eventd      电源事件守护进程（procd）
+  files/usr/lib/ups-monitor/event-daemon.sh  电源事件状态机（轮询 upsc、执行 hooks）
+  files/usr/lib/ups-monitor/wol.sh            Wake-on-LAN 辅助脚本
+  files/usr/share/ups-monitor/hooks/          默认 hook 示例（postinst 首次安装到 /etc/ups-monitor/hooks）
 src/                     前端源码
 public/                  静态资源
+tests/                   本地测试（不参与打包）
 ```
+
+## 测试
+
+```bash
+sh tests/event-daemon/run-tests.sh   # 电源事件守护进程单元测试（Linux / Git Bash / dash 均可）
+npx vue-tsc --noEmit && npx vite build
+```
+
+守护进程测试使用假的 `upsc` / `uci` / `logger` 和假 hook，通过 `UPS_EVENT_NOW` 模拟时钟，覆盖延迟确认、闪断取消、低电量、未知状态、脚本超时、重启去重、日志轮转等场景，不会执行真实的 SSH、关机或 WoL 命令。
 
 ## 本地打包
 

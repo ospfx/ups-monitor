@@ -9,6 +9,14 @@ import type {
   UPSStatus,
   UPSVariable
 } from '@/types/ups'
+import type {
+  EventLogEntry,
+  EventsConfig,
+  HookFile,
+  HookName,
+  HooksState,
+  SshKeyInfo
+} from '@/types/events'
 
 // Same-origin request to the LuCI-protected JSON endpoint.
 const api = axios.create({
@@ -477,6 +485,358 @@ export const capacityApi = {
         return { success: true }
       }
       throw new Error('无法清空历史记录，请确认已登录 LuCI')
+    }
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* 电源事件守护进程（ups-eventd）                                        */
+/* ------------------------------------------------------------------ */
+
+const EVENTS_CONFIG_URL = '/cgi-bin/luci/admin/services/ups-monitor/get-events-config'
+const EVENTS_SAVE_URL = '/cgi-bin/luci/admin/services/ups-monitor/save-events-config'
+const HOOKS_URL = '/cgi-bin/luci/admin/services/ups-monitor/get-hooks'
+const HOOK_SAVE_URL = '/cgi-bin/luci/admin/services/ups-monitor/save-hook'
+const HOOK_CHECK_URL = '/cgi-bin/luci/admin/services/ups-monitor/check-hook'
+const EVENTS_LOG_URL = '/cgi-bin/luci/admin/services/ups-monitor/events-log'
+const SSH_KEY_GET_URL = '/cgi-bin/luci/admin/services/ups-monitor/get-ssh-key'
+const SSH_KEY_GENERATE_URL = '/cgi-bin/luci/admin/services/ups-monitor/generate-ssh-key'
+const SSH_KEY_UPLOAD_URL = '/cgi-bin/luci/admin/services/ups-monitor/upload-ssh-key'
+const SSH_KEY_DELETE_URL = '/cgi-bin/luci/admin/services/ups-monitor/delete-ssh-key'
+
+const DEFAULT_EVENTS_CONFIG: EventsConfig = {
+  enabled: false,
+  poll_interval: 2,
+  on_battery_delay: 120,
+  on_line_delay: 0,
+  hook_timeout: 120,
+  low_battery_enabled: true,
+  low_battery_charge: 20,
+  low_battery_delay: 0,
+  fire_on_start: false,
+  ups_name: 'ups'
+}
+
+function eventsInt(value: unknown, fallback: number): number {
+  const parsed = Number(value)
+  return Number.isFinite(parsed) ? parsed : fallback
+}
+
+function eventsFlag(value: unknown, fallback: boolean): boolean {
+  if (typeof value === 'boolean') return value
+  if (typeof value === 'number') return value !== 0
+  if (typeof value === 'string') {
+    const lower = value.trim().toLowerCase()
+    if (lower === '1' || lower === 'true' || lower === 'yes') return true
+    if (lower === '0' || lower === 'false' || lower === 'no') return false
+  }
+  return fallback
+}
+
+function normalizeEventsConfig(data: any): EventsConfig {
+  return {
+    enabled: eventsFlag(data?.enabled, false),
+    poll_interval: eventsInt(data?.poll_interval, 2),
+    on_battery_delay: eventsInt(data?.on_battery_delay, 120),
+    on_line_delay: eventsInt(data?.on_line_delay, 0),
+    hook_timeout: eventsInt(data?.hook_timeout, 120),
+    low_battery_enabled: eventsFlag(data?.low_battery_enabled, true),
+    low_battery_charge: eventsInt(data?.low_battery_charge, 20),
+    low_battery_delay: eventsInt(data?.low_battery_delay, 0),
+    fire_on_start: eventsFlag(data?.fire_on_start, false),
+    ups_name: String(data?.ups_name ?? 'ups')
+  }
+}
+
+/** 开发模式（无路由器）下的默认示例脚本 */
+const DEFAULT_HOOK_CONTENT: Record<HookName, string> = {
+  'on-battery':
+    '#!/bin/sh\n' +
+    '# on-battery 默认示例：只记录日志，不会真的关机\n' +
+    'logger -t ups-hook "on-battery: ups=$UPS_NAME status=$UPS_STATUS charge=$UPS_CHARGE" 2>/dev/null || true\n' +
+    'exit 0\n',
+  'on-line':
+    '#!/bin/sh\n' +
+    '# on-line 默认示例：只记录日志；来电 WoL 示例见路由器上的默认文件\n' +
+    'logger -t ups-hook "on-line: ups=$UPS_NAME status=$UPS_STATUS" 2>/dev/null || true\n' +
+    'exit 0\n',
+  'on-lowbattery':
+    '#!/bin/sh\n' +
+    '# on-lowbattery 默认示例：只记录日志，强制关机由用户脚本决定\n' +
+    'logger -t ups-hook "on-lowbattery: ups=$UPS_NAME charge=$UPS_CHARGE" 2>/dev/null || true\n' +
+    'exit 0\n'
+}
+
+const HOOK_NAMES: HookName[] = ['on-battery', 'on-line', 'on-lowbattery']
+
+function normalizeHookFile(data: any): HookFile {
+  return {
+    path: String(data?.path ?? ''),
+    exists: Boolean(data?.exists),
+    executable: Boolean(data?.executable),
+    content: String(data?.content ?? '')
+  }
+}
+
+function normalizeHooksState(data: any): HooksState {
+  const hooks = {} as Record<HookName, HookFile>
+  const defaults = {} as Record<HookName, string>
+  for (const name of HOOK_NAMES) {
+    hooks[name] = normalizeHookFile(data?.hooks?.[name])
+    defaults[name] = String(data?.defaults?.[name] ?? DEFAULT_HOOK_CONTENT[name])
+  }
+  return { hooks, defaults }
+}
+
+function normalizeEventLogEntry(data: any): EventLogEntry | null {
+  if (typeof data !== 'object' || data === null) return null
+  const ts = eventsInt(data.ts, 0)
+  if (ts <= 0) return null
+  return {
+    ts,
+    event: String(data.event ?? ''),
+    status: String(data.status ?? ''),
+    charge: typeof data.charge === 'number' ? data.charge : null,
+    exit: eventsInt(data.exit, 0),
+    duration: eventsInt(data.duration, 0),
+    timeout: Boolean(data.timeout),
+    hook: String(data.hook ?? '')
+  }
+}
+
+function normalizeSshKey(data: any): SshKeyInfo {
+  return {
+    exists: Boolean(data?.exists),
+    public: String(data?.public ?? ''),
+    fingerprint: String(data?.fingerprint ?? '')
+  }
+}
+
+export const eventsApi = {
+  /** 读取 /etc/config/ups_monitor 的 events 段 */
+  async getConfig(): Promise<EventsConfig> {
+    try {
+      const response = await api.get(EVENTS_CONFIG_URL)
+      if (typeof response.data !== 'object' || response.data === null)
+        throw new Error('电源事件配置接口返回格式错误')
+      return normalizeEventsConfig(response.data)
+    } catch (error) {
+      if (import.meta.env.DEV) {
+        console.warn('Events config API unreachable, using defaults', error)
+        return { ...DEFAULT_EVENTS_CONFIG }
+      }
+      throw new Error('无法读取电源事件配置，请确认已登录 LuCI')
+    }
+  },
+
+  async saveConfig(config: EventsConfig): Promise<{ success: boolean; message?: string; error?: string }> {
+    try {
+      const response = await api.post(EVENTS_SAVE_URL, config, {
+        headers: { 'Content-Type': 'application/json' }
+      })
+      if (typeof response.data !== 'object' || response.data === null)
+        throw new Error('保存接口返回格式错误')
+      return response.data
+    } catch (error) {
+      if (import.meta.env.DEV) {
+        console.warn('Events save API unreachable, simulating success', error)
+        return { success: true, message: '电源事件设置已保存（模拟）' }
+      }
+      throw new Error('保存电源事件配置失败，请确认已登录 LuCI')
+    }
+  },
+
+  /** 三个 hook 的当前内容 + 随包默认示例 */
+  async getHooks(): Promise<HooksState> {
+    try {
+      const response = await api.get(HOOKS_URL)
+      if (typeof response.data !== 'object' || response.data === null)
+        throw new Error('脚本接口返回格式错误')
+      return normalizeHooksState(response.data)
+    } catch (error) {
+      if (import.meta.env.DEV) {
+        console.warn('Hooks API unreachable, using defaults', error)
+        const hooks = {} as Record<HookName, HookFile>
+        const defaults = {} as Record<HookName, string>
+        for (const name of HOOK_NAMES) {
+          defaults[name] = DEFAULT_HOOK_CONTENT[name]
+          hooks[name] = {
+            path: '/etc/ups-monitor/hooks/' + name + '.sh',
+            exists: false,
+            executable: false,
+            content: DEFAULT_HOOK_CONTENT[name]
+          }
+        }
+        return { hooks, defaults }
+      }
+      throw new Error('无法读取电源事件脚本，请确认已登录 LuCI')
+    }
+  },
+
+  async saveHook(
+    name: HookName,
+    content: string
+  ): Promise<{ success: boolean; message?: string; error?: string }> {
+    try {
+      const response = await api.post(
+        HOOK_SAVE_URL,
+        { name, content },
+        { headers: { 'Content-Type': 'application/json' } }
+      )
+      if (typeof response.data !== 'object' || response.data === null)
+        throw new Error('保存脚本接口返回格式错误')
+      return response.data
+    } catch (error) {
+      if (import.meta.env.DEV) {
+        console.warn('Hook save API unreachable, simulating success', error)
+        return { success: true, message: '脚本已保存（模拟）' }
+      }
+      throw new Error('保存脚本失败，请确认已登录 LuCI')
+    }
+  },
+
+  /** sh -n 语法检查（检查编辑器中尚未保存的内容） */
+  async checkHook(
+    name: HookName,
+    content: string
+  ): Promise<{ success: boolean; message?: string; error?: string }> {
+    try {
+      const response = await api.post(
+        HOOK_CHECK_URL,
+        { name, content },
+        { headers: { 'Content-Type': 'application/json' } }
+      )
+      if (typeof response.data !== 'object' || response.data === null)
+        throw new Error('语法检查接口返回格式错误')
+      return response.data
+    } catch (error) {
+      if (import.meta.env.DEV) {
+        console.warn('Hook check API unreachable, simulating success', error)
+        return { success: true, message: '语法检查通过（模拟）' }
+      }
+      throw new Error('语法检查失败，请确认已登录 LuCI')
+    }
+  },
+
+  /** 最近 50 条事件日志（/tmp/ups-monitor/events.jsonl） */
+  async getLog(): Promise<EventLogEntry[]> {
+    try {
+      const response = await api.get(EVENTS_LOG_URL)
+      if (typeof response.data !== 'object' || !Array.isArray(response.data.events))
+        throw new Error('事件日志接口返回格式错误')
+      return (response.data.events as unknown[])
+        .map((item) => normalizeEventLogEntry(item))
+        .filter((item): item is EventLogEntry => item !== null)
+    } catch (error) {
+      if (import.meta.env.DEV) {
+        console.warn('Events log API unreachable, using empty log', error)
+        return []
+      }
+      throw new Error('无法读取事件日志，请确认已登录 LuCI')
+    }
+  }
+}
+
+export interface SshKeyResult {
+  success: boolean
+  exists?: boolean
+  public?: string
+  fingerprint?: string
+  message?: string
+  error?: string
+}
+
+export const sshKeyApi = {
+  /** 只返回公钥与指纹，私钥永远不离开路由器 */
+  async get(): Promise<SshKeyInfo> {
+    try {
+      const response = await api.get(SSH_KEY_GET_URL)
+      if (typeof response.data !== 'object' || response.data === null)
+        throw new Error('SSH 密钥接口返回格式错误')
+      return normalizeSshKey(response.data)
+    } catch (error) {
+      if (import.meta.env.DEV) {
+        console.warn('SSH key API unreachable, using empty state', error)
+        return { exists: false, public: '', fingerprint: '' }
+      }
+      throw new Error('无法读取 SSH 密钥状态，请确认已登录 LuCI')
+    }
+  },
+
+  async generate(): Promise<SshKeyResult> {
+    try {
+      const response = await api.post(SSH_KEY_GENERATE_URL, {}, {
+        headers: { 'Content-Type': 'application/json' }
+      })
+      if (typeof response.data !== 'object' || response.data === null)
+        throw new Error('生成密钥接口返回格式错误')
+      return response.data
+    } catch (error) {
+      if (import.meta.env.DEV) {
+        console.warn('SSH key generate API unreachable, simulating success', error)
+        return {
+          success: true,
+          public: 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDemoKeyForDevelopmentOnly',
+          fingerprint: 'SHA256:demo-fingerprint',
+          message: 'SSH 私钥已生成（模拟）'
+        }
+      }
+      throw new Error('生成 SSH 密钥失败，请确认已登录 LuCI')
+    }
+  },
+
+  async upload(privateKey: string): Promise<SshKeyResult> {
+    try {
+      const response = await api.post(
+        SSH_KEY_UPLOAD_URL,
+        { private_key: privateKey },
+        { headers: { 'Content-Type': 'application/json' } }
+      )
+      if (typeof response.data !== 'object' || response.data === null)
+        throw new Error('上传密钥接口返回格式错误')
+      return response.data
+    } catch (error) {
+      if (import.meta.env.DEV) {
+        console.warn('SSH key upload API unreachable, simulating success', error)
+        return { success: true, message: 'SSH 私钥已上传（模拟）' }
+      }
+      throw new Error('上传 SSH 密钥失败，请确认已登录 LuCI')
+    }
+  },
+
+  async uploadBase64(privateKeyBase64: string): Promise<SshKeyResult> {
+    try {
+      const response = await api.post(
+        SSH_KEY_UPLOAD_URL,
+        { private_key_base64: privateKeyBase64 },
+        { headers: { 'Content-Type': 'application/json' } }
+      )
+      if (typeof response.data !== 'object' || response.data === null)
+        throw new Error('上传密钥接口返回格式错误')
+      return response.data
+    } catch (error) {
+      if (import.meta.env.DEV) {
+        console.warn('SSH key upload API unreachable, simulating success', error)
+        return { success: true, message: 'SSH 私钥已上传（模拟）' }
+      }
+      throw new Error('上传 SSH 密钥失败，请确认已登录 LuCI')
+    }
+  },
+
+  async remove(): Promise<SshKeyResult> {
+    try {
+      const response = await api.post(SSH_KEY_DELETE_URL, {}, {
+        headers: { 'Content-Type': 'application/json' }
+      })
+      if (typeof response.data !== 'object' || response.data === null)
+        throw new Error('删除密钥接口返回格式错误')
+      return response.data
+    } catch (error) {
+      if (import.meta.env.DEV) {
+        console.warn('SSH key delete API unreachable, simulating success', error)
+        return { success: true, message: 'SSH 私钥已删除（模拟）' }
+      }
+      throw new Error('删除 SSH 密钥失败，请确认已登录 LuCI')
     }
   }
 }

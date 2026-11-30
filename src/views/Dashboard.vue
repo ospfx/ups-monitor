@@ -7,9 +7,13 @@ import PowerCard from '@/components/PowerCard.vue'
 import ChartCard from '@/components/ChartCard.vue'
 import ControlCard from '@/components/ControlCard.vue'
 import ConfigCard from '@/components/ConfigCard.vue'
+import EventSettingsCard from '@/components/EventSettingsCard.vue'
+import HookEditorCard from '@/components/HookEditorCard.vue'
+import SshKeyCard from '@/components/SshKeyCard.vue'
+import EventLogCard from '@/components/EventLogCard.vue'
 
 const upsStore = useUPSStore()
-const activeTab = ref<'monitor' | 'config'>('monitor')
+const activeTab = ref<'monitor' | 'config' | 'events'>('monitor')
 
 onMounted(() => {
   const upsName = new URLSearchParams(window.location.search).get('ups') || 'ups'
@@ -47,6 +51,17 @@ onUnmounted(() => {
       >
         ⚙️ NUT 配置
       </button>
+      <button
+        @click="activeTab = 'events'"
+        :class="[
+          'px-4 py-2 font-medium transition-colors',
+          activeTab === 'events'
+            ? 'text-accent-cyan border-b-2 border-accent-cyan'
+            : 'text-gray-400 hover:text-gray-300'
+        ]"
+      >
+        🔔 电源事件
+      </button>
     </div>
 
     <!-- 监控标签页 -->
@@ -66,6 +81,14 @@ onUnmounted(() => {
     <!-- 配置标签页 -->
     <div v-if="activeTab === 'config'" class="space-y-6">
       <ConfigCard />
+    </div>
+
+    <!-- 电源事件标签页 -->
+    <div v-if="activeTab === 'events'" class="space-y-6">
+      <EventSettingsCard />
+      <HookEditorCard />
+      <SshKeyCard />
+      <EventLogCard />
     </div>
 
     <!-- 错误提示 -->

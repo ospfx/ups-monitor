@@ -87,6 +87,14 @@
 
 ## 版本历史
 
+### v1.5.0 (2026-11-30)
+- 新增「电源事件」：轮询 UPS 状态，断电/来电/低电量触发用户自定义 hook 脚本，支持网页编辑与语法检查
+- 断电默认延迟 120s、来电 0s、脚本超时 120s；低电量可按 LB 或电量阈值（默认 20%）强制触发 on-lowbattery.sh
+- 新增来电 WoL：etherwake 依赖 + wol.sh 助手，可在 on-line 脚本中唤醒远程主机
+- 新增 SSH 密钥管理：网页生成 Dropbear ed25519 密钥、显示/复制公钥、上传自定义 Dropbear 私钥、删除密钥（OpenSSH 私钥需 openssh-client，当前 Dropbear 不支持）
+- 事件日志 JSONL（最近 200 条）与 UI 表格
+- 使用说明与默认 Linux 示例脚本（默认只写日志，避免误关机）
+
 ### v1.4.3 (2026-11-30)
 - 修复切换蜂鸣器/执行 UPS 命令返回 HTTP 500：nut_credentials() 调用了定义在其后的 uci_sections()/uci_get()，ucode 不支持这种前向引用（v1.4.2 回归）；已把 UCI 辅助函数移动到 nut_credentials 之前
 

@@ -1273,6 +1273,604 @@ function action_list_drivers() {
 	http.write_json({ drivers: list_drivers() });
 }
 
+/* ------------------------------------------------------------------ */
+/* Power event hooks (/etc/config/ups_monitor, section 'events')       */
+/* ------------------------------------------------------------------ */
+/* The event daemon polls upsc and runs user hooks when mains is lost or
+ * restored. This block only reads/writes the configuration, the hook
+ * scripts and the event log; the daemon itself does the triggering. */
+
+const EVENTS_CONFIG = 'ups_monitor';
+const EVENTS_SECTION = 'events';
+const HOOK_DIR = '/etc/ups-monitor/hooks';
+const HOOK_DEFAULT_DIR = '/usr/share/ups-monitor/hooks';
+const HOOK_MAX_BYTES = 65536;
+const HOOK_NAMES = [ 'on-battery', 'on-line', 'on-lowbattery' ];
+const EVENTS_LOG_FILE = '/tmp/ups-monitor/events.jsonl';
+const EVENTS_LOG_LINES = 50;
+
+function events_get(option) {
+	return uci_get(EVENTS_CONFIG, EVENTS_SECTION, option);
+}
+
+function events_flag(option, fallback) {
+	let value = events_get(option);
+
+	if (value == null || value == '')
+		return fallback;
+
+	return (value == '1');
+}
+
+function get_events_config() {
+	return {
+		enabled: events_flag('enabled', false),
+		poll_interval: bounded_int(events_get('poll_interval'), 2, 1, 300),
+		on_battery_delay: bounded_int(events_get('on_battery_delay'), 120, 0, 86400),
+		on_line_delay: bounded_int(events_get('on_line_delay'), 0, 0, 86400),
+		hook_timeout: bounded_int(events_get('hook_timeout'), 120, 1, 3600),
+		low_battery_enabled: events_flag('low_battery_enabled', true),
+		low_battery_charge: bounded_int(events_get('low_battery_charge'), 20, 1, 100),
+		low_battery_delay: bounded_int(events_get('low_battery_delay'), 0, 0, 86400),
+		fire_on_start: events_flag('fire_on_start', false),
+		ups_name: normalize_name(events_get('ups_name') ?? DEFAULT_UPS)
+	};
+}
+
+function validate_events(data) {
+	if (type(data) != 'object')
+		return 'Invalid power event configuration';
+
+	let ranges = {
+		poll_interval: [ 1, 300 ],
+		on_battery_delay: [ 0, 86400 ],
+		on_line_delay: [ 0, 86400 ],
+		hook_timeout: [ 1, 3600 ],
+		low_battery_charge: [ 1, 100 ],
+		low_battery_delay: [ 0, 86400 ]
+	};
+
+	for (let key in [ 'poll_interval', 'on_battery_delay', 'on_line_delay', 'hook_timeout', 'low_battery_charge', 'low_battery_delay' ]) {
+		let value = data[key];
+
+		if (value == null || value == '')
+			continue;
+
+		let text = trim(sprintf('%s', value));
+
+		if (!match(text, /^[0-9]+$/))
+			return sprintf('Invalid %s value', key);
+
+		let number = int(text);
+
+		if (number < ranges[key][0] || number > ranges[key][1])
+			return sprintf('Invalid %s range (%d-%d)', key, ranges[key][0], ranges[key][1]);
+	}
+
+	let ups_name = sprintf('%s', data.ups_name ?? DEFAULT_UPS);
+
+	if (!match(ups_name, /^[A-Za-z0-9_.-]+$/))
+		return 'Invalid UPS name';
+
+	return null;
+}
+
+function save_events_config(data) {
+	let error = validate_events(data);
+
+	if (error)
+		return { success: false, error: error };
+
+	let enabled = (data.enabled == true || data.enabled == 1 || data.enabled == '1');
+	let low_battery_enabled = (data.low_battery_enabled == true || data.low_battery_enabled == 1 || data.low_battery_enabled == '1');
+	let fire_on_start = (data.fire_on_start == true || data.fire_on_start == 1 || data.fire_on_start == '1');
+
+	// Create the section when it is missing (e.g. after an upgrade from a
+	// build without the feature); existing options are overwritten on save.
+	uci_set(sprintf('%s.%s', EVENTS_CONFIG, EVENTS_SECTION), EVENTS_SECTION);
+
+	uci_set('ups_monitor.events.enabled', enabled ? '1' : '0');
+	uci_set('ups_monitor.events.poll_interval', sprintf('%d', bounded_int(data.poll_interval, 2, 1, 300)));
+	uci_set('ups_monitor.events.on_battery_delay', sprintf('%d', bounded_int(data.on_battery_delay, 120, 0, 86400)));
+	uci_set('ups_monitor.events.on_line_delay', sprintf('%d', bounded_int(data.on_line_delay, 0, 0, 86400)));
+	uci_set('ups_monitor.events.hook_timeout', sprintf('%d', bounded_int(data.hook_timeout, 120, 1, 3600)));
+	uci_set('ups_monitor.events.low_battery_enabled', low_battery_enabled ? '1' : '0');
+	uci_set('ups_monitor.events.low_battery_charge', sprintf('%d', bounded_int(data.low_battery_charge, 20, 1, 100)));
+	uci_set('ups_monitor.events.low_battery_delay', sprintf('%d', bounded_int(data.low_battery_delay, 0, 0, 86400)));
+	uci_set('ups_monitor.events.fire_on_start', fire_on_start ? '1' : '0');
+	uci_set('ups_monitor.events.ups_name', normalize_name(data.ups_name ?? DEFAULT_UPS));
+
+	if (system('uci commit ups_monitor >/dev/null 2>&1') != 0)
+		return { success: false, error: 'Failed to commit UCI configuration' };
+
+	system('/etc/init.d/ups-eventd restart >/dev/null 2>&1');
+
+	return { success: true, message: 'Power event settings saved and the event daemon restarted' };
+}
+
+function read_text_file(path) {
+	let handle = fs.popen(sprintf('cat %s 2>/dev/null', shell_quote(path)));
+	let text = '';
+
+	if (handle) {
+		text = handle.read('all');
+		handle.close();
+	}
+
+	return text ?? '';
+}
+
+function valid_hook_name(name) {
+	for (let allowed in HOOK_NAMES)
+		if (allowed == name)
+			return true;
+
+	return false;
+}
+
+function hook_path(name) {
+	return sprintf('%s/%s.sh', HOOK_DIR, name);
+}
+
+function hook_info(name) {
+	let path = hook_path(name);
+
+	return {
+		path: path,
+		exists: system(sprintf('test -f %s', shell_quote(path))) == 0,
+		executable: system(sprintf('test -x %s', shell_quote(path))) == 0,
+		content: read_text_file(path)
+	};
+}
+
+function get_hooks() {
+	let hooks = {};
+	let defaults = {};
+
+	for (let name in HOOK_NAMES) {
+		hooks[name] = hook_info(name);
+		defaults[name] = read_text_file(sprintf('%s/%s.sh', HOOK_DEFAULT_DIR, name));
+	}
+
+	return { hooks: hooks, defaults: defaults };
+}
+
+function hook_content_error(content) {
+	if (type(content) != 'string')
+		return 'Hook script content is missing';
+
+	if (length(content) > HOOK_MAX_BYTES)
+		return sprintf('Hook script is too large (%d KB max)', HOOK_MAX_BYTES / 1024);
+
+	return null;
+}
+
+function save_hook_script(data) {
+	if (type(data) != 'object')
+		return { success: false, error: 'Invalid hook request' };
+
+	let name = sprintf('%s', data.name ?? '');
+
+	if (!valid_hook_name(name))
+		return { success: false, error: 'Unknown hook name' };
+
+	let error = hook_content_error(data.content);
+
+	if (error)
+		return { success: false, error: error };
+
+	let content = data.content;
+	let path = hook_path(name);
+	let tmp = '/tmp/ups-monitor-hook.tmp';
+
+	// The script is written through the shell like every other privileged
+	// operation in this controller; shell_quote() keeps it inert. The final
+	// file is root only (0700) because hooks run as root.
+	let command = sprintf('mkdir -p %s && chmod 700 %s && umask 077 && printf %%s %s > %s && chmod 700 %s && mv -f %s %s',
+		shell_quote(HOOK_DIR),
+		shell_quote(HOOK_DIR),
+		shell_quote(content),
+		shell_quote(tmp),
+		shell_quote(tmp),
+		shell_quote(tmp),
+		shell_quote(path));
+
+	if (system(command) != 0)
+		return { success: false, error: 'Failed to write the hook script' };
+
+	return { success: true, message: sprintf('Hook %s saved', name) };
+}
+
+function check_hook_script(data) {
+	let content = null;
+
+	if (type(data) == 'object' && type(data.content) == 'string')
+		content = data.content;
+	else if (type(data) == 'object' && valid_hook_name(sprintf('%s', data.name ?? '')))
+		content = read_text_file(hook_path(sprintf('%s', data.name)));
+	else
+		return { success: false, error: 'Hook script content is missing' };
+
+	let error = hook_content_error(content);
+
+	if (error)
+		return { success: false, error: error };
+
+	let tmp = '/tmp/ups-monitor-hook-check.sh';
+	let command = sprintf('umask 077 && printf %%s %s > %s && sh -n %s 2>&1; rc=$?; rm -f %s; exit $rc',
+		shell_quote(content),
+		shell_quote(tmp),
+		shell_quote(tmp),
+		shell_quote(tmp));
+
+	let handle = fs.popen(command);
+
+	if (!handle)
+		return { success: false, error: 'Failed to run the syntax check' };
+
+	let output = handle.read('all');
+	let exit_code = handle.close();
+	let detail = trim(output ?? '');
+
+	if (exit_code == 0)
+		return { success: true, message: 'Syntax OK' };
+
+	return { success: false, error: length(detail) ? detail : 'Syntax error' };
+}
+
+function read_events_log() {
+	let events = [];
+	let handle = fs.popen(sprintf('tail -n %d %s 2>/dev/null', EVENTS_LOG_LINES, shell_quote(EVENTS_LOG_FILE)));
+
+	if (!handle)
+		return events;
+
+	let output = handle.read('all');
+	handle.close();
+
+	for (let line in split(output ?? '', '\n')) {
+		line = trim(line);
+
+		if (!length(line) || substr(line, 0, 1) != '{')
+			continue;
+
+		let entry = null;
+
+		try {
+			entry = json(line);
+		} catch (e) {
+			continue;
+		}
+
+		if (type(entry) != 'object')
+			continue;
+
+		let charge = entry.charge;
+		let charge_value = null;
+
+		if (type(charge) == 'int' || type(charge) == 'double')
+			charge_value = charge;
+
+		push(events, {
+			ts: int(entry.ts ?? 0),
+			event: sprintf('%s', entry.event ?? ''),
+			status: sprintf('%s', entry.status ?? ''),
+			charge: charge_value,
+			exit: int(entry.exit ?? 0),
+			duration: int(entry.duration ?? 0),
+			timeout: (entry.timeout == true),
+			hook: sprintf('%s', entry.hook ?? '')
+		});
+	}
+
+	return events;
+}
+
+function request_json_body() {
+	let body = http.content();
+
+	if (type(body) != 'string' || !length(trim(body)))
+		return null;
+
+	let parsed = null;
+
+	try {
+		parsed = json(body);
+	} catch (e) {
+		return null;
+	}
+
+	return (type(parsed) == 'object') ? parsed : null;
+}
+
+/* ------------------------------------------------------------------ */
+/* SSH key management (Dropbear format only)                           */
+/* ------------------------------------------------------------------ */
+/* Dropbear's ssh-keygen is a symlink to dropbearkey: it generates and
+ * validates Dropbear private keys but rejects OpenSSH PEM/OPENSSH keys.
+ * The private key is never sent to the browser; only the public key and the
+ * fingerprint are returned. */
+
+const SSH_KEY_DIR = '/etc/ups-monitor';
+const SSH_KEY_FILE = '/etc/ups-monitor/id_ed25519';
+const SSH_KEY_BACKUP = '/etc/ups-monitor/id_ed25519.bak';
+const SSH_KEY_MAX_BYTES = 20000;
+const SSH_OPENSSH_ERROR = '当前系统为 Dropbear，不支持 OpenSSH 私钥；请用网页生成或上传 Dropbear 格式';
+
+function ssh_key_exists() {
+	return system(sprintf('test -f %s', shell_quote(SSH_KEY_FILE))) == 0;
+}
+
+function probe_ssh_key(path) {
+	let handle = fs.popen(sprintf('dropbearkey -y -f %s 2>/dev/null', shell_quote(path)));
+
+	if (!handle)
+		return { ok: false, public: '', fingerprint: '' };
+
+	let output = handle.read('all');
+	let exit_code = handle.close();
+	let public_key = '';
+	let fingerprint = '';
+
+	for (let line in split(output ?? '', '\n')) {
+		line = trim(line);
+
+		if (match(line, /^ssh-[A-Za-z0-9-]+ /))
+			public_key = line;
+		else if (match(line, /^Fingerprint: /))
+			fingerprint = trim(substr(line, 12));
+	}
+
+	return {
+		ok: (exit_code == 0 && length(public_key) > 0),
+		public: public_key,
+		fingerprint: fingerprint
+	};
+}
+
+function get_ssh_key_info() {
+	if (!ssh_key_exists())
+		return { exists: false, public: '', fingerprint: '' };
+
+	let probe = probe_ssh_key(SSH_KEY_FILE);
+
+	return {
+		exists: true,
+		public: probe.public,
+		fingerprint: probe.fingerprint
+	};
+}
+
+function backup_ssh_key() {
+	if (!ssh_key_exists())
+		return true;
+
+	return system(sprintf('mv -f %s %s && chmod 600 %s',
+		shell_quote(SSH_KEY_FILE),
+		shell_quote(SSH_KEY_BACKUP),
+		shell_quote(SSH_KEY_BACKUP))) == 0;
+}
+
+function generate_ssh_key() {
+	if (system(sprintf('mkdir -p %s && chmod 700 %s', shell_quote(SSH_KEY_DIR), shell_quote(SSH_KEY_DIR))) != 0)
+		return { success: false, error: '无法创建 /etc/ups-monitor 目录' };
+
+	if (!backup_ssh_key())
+		return { success: false, error: '无法备份现有的 SSH 私钥' };
+
+	let handle = fs.popen(sprintf('umask 077 && dropbearkey -t ed25519 -f %s 2>&1', shell_quote(SSH_KEY_FILE)));
+
+	if (!handle)
+		return { success: false, error: '无法执行 dropbearkey' };
+
+	let output = trim(handle.read('all') ?? '');
+	let exit_code = handle.close();
+
+	if (exit_code != 0)
+		return {
+			success: false,
+			error: length(output) ? sprintf('生成 SSH 私钥失败：%s', output) : '生成 SSH 私钥失败'
+		};
+
+	system(sprintf('chmod 600 %s', shell_quote(SSH_KEY_FILE)));
+
+	let probe = probe_ssh_key(SSH_KEY_FILE);
+
+	if (!probe.ok)
+		return { success: false, error: 'SSH 私钥已生成，但无法读取公钥（dropbearkey -y 失败）' };
+
+	return {
+		success: true,
+		public: probe.public,
+		fingerprint: probe.fingerprint,
+		message: 'SSH 私钥已生成（dropbearkey, ed25519）'
+	};
+}
+
+function upload_ssh_key(data) {
+	if (type(data) != 'object')
+		return { success: false, error: 'Invalid SSH key request' };
+
+	let text = sprintf('%s', data.private_key ?? '');
+	let encoded = replace(trim(sprintf('%s', data.private_key_base64 ?? '')), /[ \t\r\n]+/g, '');
+	let tmp = '/tmp/ups-monitor-key.tmp';
+	let is_encoded = length(encoded) > 0;
+
+	if (!is_encoded && !length(trim(text)))
+		return { success: false, error: '私钥内容为空' };
+
+	if (is_encoded) {
+		if (!match(encoded, /^[A-Za-z0-9+\/=\r\n]+$/))
+			return { success: false, error: '私钥 base64 编码无效' };
+
+		if (length(encoded) > SSH_KEY_MAX_BYTES * 2)
+			return { success: false, error: sprintf('私钥文件过大（上限 %d KB）', SSH_KEY_MAX_BYTES / 1024) };
+
+		let raw = b64dec(encoded);
+
+		if (raw == null || !length(raw))
+			return { success: false, error: '私钥 base64 解码失败' };
+
+		if (match(raw, /BEGIN (OPENSSH|RSA|EC|DSA) PRIVATE KEY/) || match(raw, /BEGIN PRIVATE KEY/))
+			return { success: false, error: SSH_OPENSSH_ERROR };
+
+		// Dropbear private keys are binary. Decode the base64 payload inside a
+		// small ucode process and redirect its binary stdout to the temp file;
+		// this avoids shell quoting of NUL bytes.
+		if (system(sprintf('umask 077 && ucode -e %s > %s && chmod 600 %s',
+			shell_quote(sprintf('print(b64dec("%s"))', encoded)),
+			shell_quote(tmp),
+			shell_quote(tmp))) != 0)
+			return { success: false, error: '无法写入临时私钥文件' };
+	}
+	else {
+		if (length(text) > SSH_KEY_MAX_BYTES)
+			return { success: false, error: sprintf('私钥文件过大（上限 %d KB）', SSH_KEY_MAX_BYTES / 1024) };
+
+		if (match(text, /BEGIN (OPENSSH|RSA|EC|DSA) PRIVATE KEY/) || match(text, /BEGIN PRIVATE KEY/))
+			return { success: false, error: SSH_OPENSSH_ERROR };
+
+		if (system(sprintf('umask 077 && printf %%s %s > %s && chmod 600 %s',
+			shell_quote(text),
+			shell_quote(tmp),
+			shell_quote(tmp))) != 0)
+			return { success: false, error: '无法写入临时私钥文件' };
+	}
+
+	let handle = fs.popen(sprintf('dropbearkey -y -f %s 2>&1', shell_quote(tmp)));
+
+	if (!handle) {
+		system(sprintf('rm -f %s', shell_quote(tmp)));
+		return { success: false, error: '无法执行 dropbearkey' };
+	}
+
+	let output = trim(handle.read('all') ?? '');
+	let exit_code = handle.close();
+
+	if (exit_code != 0) {
+		system(sprintf('rm -f %s', shell_quote(tmp)));
+
+		return {
+			success: false,
+			error: length(output) ? sprintf('不是有效的 Dropbear 私钥：%s', output) : '不是有效的 Dropbear 私钥'
+		};
+	}
+
+	if (system(sprintf('mkdir -p %s && chmod 700 %s', shell_quote(SSH_KEY_DIR), shell_quote(SSH_KEY_DIR))) != 0) {
+		system(sprintf('rm -f %s', shell_quote(tmp)));
+		return { success: false, error: '无法创建 /etc/ups-monitor 目录' };
+	}
+
+	if (!backup_ssh_key()) {
+		system(sprintf('rm -f %s', shell_quote(tmp)));
+		return { success: false, error: '无法备份现有的 SSH 私钥' };
+	}
+
+	if (system(sprintf('mv -f %s %s && chmod 600 %s',
+		shell_quote(tmp),
+		shell_quote(SSH_KEY_FILE),
+		shell_quote(SSH_KEY_FILE))) != 0)
+		return { success: false, error: '无法安装上传的 SSH 私钥' };
+
+	let probe = probe_ssh_key(SSH_KEY_FILE);
+
+	if (!probe.ok)
+		return { success: false, error: '私钥已保存，但无法读取公钥' };
+
+	return {
+		success: true,
+		public: probe.public,
+		fingerprint: probe.fingerprint,
+		message: 'SSH 私钥已上传（Dropbear 格式）'
+	};
+}
+
+function delete_ssh_key() {
+	system(sprintf('rm -f %s %s', shell_quote(SSH_KEY_FILE), shell_quote(SSH_KEY_BACKUP)));
+
+	return { success: true, message: 'SSH 私钥已删除' };
+}
+
+/* ------------------------------------------------------------------ */
+/* Power event / SSH key actions                                       */
+/* ------------------------------------------------------------------ */
+
+function action_get_events_config() {
+	http.prepare_content('application/json; charset=UTF-8');
+	http.write_json(get_events_config());
+}
+
+function action_save_events_config() {
+	let data = request_json_body();
+
+	http.prepare_content('application/json; charset=UTF-8');
+
+	if (type(data) != 'object') {
+		http.write_json({ success: false, error: 'No power event configuration provided' });
+		return;
+	}
+
+	http.write_json(save_events_config(data));
+}
+
+function action_get_hooks() {
+	http.prepare_content('application/json; charset=UTF-8');
+	http.write_json(get_hooks());
+}
+
+function action_save_hook() {
+	let data = request_json_body();
+
+	http.prepare_content('application/json; charset=UTF-8');
+
+	if (type(data) != 'object') {
+		http.write_json({ success: false, error: 'No hook data provided' });
+		return;
+	}
+
+	http.write_json(save_hook_script(data));
+}
+
+function action_check_hook() {
+	let data = request_json_body();
+
+	http.prepare_content('application/json; charset=UTF-8');
+	http.write_json(check_hook_script(data));
+}
+
+function action_events_log() {
+	http.prepare_content('application/json; charset=UTF-8');
+	http.write_json({ events: read_events_log() });
+}
+
+function action_get_ssh_key() {
+	http.prepare_content('application/json; charset=UTF-8');
+	http.write_json(get_ssh_key_info());
+}
+
+function action_generate_ssh_key() {
+	http.prepare_content('application/json; charset=UTF-8');
+	http.write_json(generate_ssh_key());
+}
+
+function action_upload_ssh_key() {
+	let data = request_json_body();
+
+	http.prepare_content('application/json; charset=UTF-8');
+
+	if (type(data) != 'object') {
+		http.write_json({ success: false, error: 'No SSH key data provided' });
+		return;
+	}
+
+	http.write_json(upload_ssh_key(data));
+}
+
+function action_delete_ssh_key() {
+	http.prepare_content('application/json; charset=UTF-8');
+	http.write_json(delete_ssh_key());
+}
+
 return {
 	action_data,
 	action_commands,
@@ -1286,6 +1884,16 @@ return {
 	action_capacity_stop,
 	action_capacity_history,
 	action_capacity_clear,
+	action_get_events_config,
+	action_save_events_config,
+	action_get_hooks,
+	action_save_hook,
+	action_check_hook,
+	action_events_log,
+	action_get_ssh_key,
+	action_generate_ssh_key,
+	action_upload_ssh_key,
+	action_delete_ssh_key,
 	get_data,
 	get_commands,
 	run_command,
@@ -1297,5 +1905,15 @@ return {
 	save_discharge,
 	nut_credentials,
 	capacity_load,
-	capacity_save
+	capacity_save,
+	get_events_config,
+	save_events_config,
+	get_hooks,
+	save_hook_script,
+	check_hook_script,
+	read_events_log,
+	get_ssh_key_info,
+	generate_ssh_key,
+	upload_ssh_key,
+	delete_ssh_key
 };

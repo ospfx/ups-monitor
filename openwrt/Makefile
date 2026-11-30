@@ -4,7 +4,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=luci-app-ups-monitor
-PKG_VERSION:=1.4.3
+PKG_VERSION:=1.5.0
 PKG_RELEASE:=1
 PKG_LICENSE:=MIT
 PKG_MAINTAINER:=ospfx
@@ -17,7 +17,7 @@ define Package/luci-app-ups-monitor
   SUBMENU:=3. Applications
   TITLE:=Modern UPS monitoring dashboard for NUT
   URL:=https://github.com/ospfx/ups-monitor
-  DEPENDS:=+luci-base +nut-server +nut-upsc +nut-upscmd +nut-driver-blazer_usb
+  DEPENDS:=+luci-base +nut-server +nut-upsc +nut-upscmd +nut-driver-blazer_usb +etherwake
   PKGARCH:=all
 endef
 
@@ -47,6 +47,7 @@ define Package/luci-app-ups-monitor/install
 	$(INSTALL_DIR) $(1)/etc/init.d
 	$(INSTALL_DIR) $(1)/etc/ups-monitor
 	$(INSTALL_DIR) $(1)/usr/lib/ups-monitor
+	$(INSTALL_DIR) $(1)/usr/share/ups-monitor/hooks
 	$(CP) $(PKG_BUILD_DIR)/dist/. $(1)/www/ups/
 	$(INSTALL_DATA) ./files/view/dashboard.js $(1)/www/luci-static/resources/view/ups-monitor/dashboard.js
 	$(INSTALL_DATA) ./files/controller/ups_monitor.uc $(1)/usr/share/ucode/luci/controller/ups_monitor.uc
@@ -56,6 +57,12 @@ define Package/luci-app-ups-monitor/install
 	$(INSTALL_DATA) ./files/etc/config/ups_monitor $(1)/usr/share/ups-monitor/ups_monitor.default
 	$(INSTALL_BIN) ./files/etc/init.d/ups-discharge $(1)/etc/init.d/ups-discharge
 	$(INSTALL_BIN) ./files/usr/lib/ups-monitor/discharge-daemon.sh $(1)/usr/lib/ups-monitor/discharge-daemon.sh
+	$(INSTALL_BIN) ./files/usr/lib/ups-monitor/event-daemon.sh $(1)/usr/lib/ups-monitor/event-daemon.sh
+	$(INSTALL_BIN) ./files/usr/lib/ups-monitor/wol.sh $(1)/usr/lib/ups-monitor/wol.sh
+	$(INSTALL_BIN) ./files/etc/init.d/ups-eventd $(1)/etc/init.d/ups-eventd
+	$(INSTALL_DATA) ./files/usr/share/ups-monitor/hooks/on-battery.sh $(1)/usr/share/ups-monitor/hooks/on-battery.sh
+	$(INSTALL_DATA) ./files/usr/share/ups-monitor/hooks/on-line.sh $(1)/usr/share/ups-monitor/hooks/on-line.sh
+	$(INSTALL_DATA) ./files/usr/share/ups-monitor/hooks/on-lowbattery.sh $(1)/usr/share/ups-monitor/hooks/on-lowbattery.sh
 endef
 
 define Package/luci-app-ups-monitor/postinst
@@ -160,9 +167,38 @@ HOTPLUG_EOF
 				uci -m import ups_monitor < "$$DISCHARGE_DEFAULT" 2>/dev/null || true
 			fi
 		fi
+		# Power event hooks: import the 'events' section when it is missing
+		# (fresh install, or an upgrade from a build without the feature).
+		# The section is appended after the discharge section in the default
+		# file; an existing user section is never touched.
+		if ! uci -q get ups_monitor.events >/dev/null 2>&1; then
+			if [ -f "$$DISCHARGE_DEFAULT" ]; then
+				TMP_EVENTS="/tmp/ups_monitor.events.$$$$"
+				awk "/^config events 'events'/ { keep = 1 } keep { print }" "$$DISCHARGE_DEFAULT" > "$$TMP_EVENTS"
+				if [ -s "$$TMP_EVENTS" ]; then
+					uci -m import ups_monitor < "$$TMP_EVENTS" 2>/dev/null || true
+				fi
+				rm -f "$$TMP_EVENTS"
+			fi
+		fi
+
 		uci -q commit ups_monitor 2>/dev/null || true
 		/etc/init.d/ups-discharge enable >/dev/null 2>&1 || true
 		/etc/init.d/ups-discharge restart >/dev/null 2>&1 || true
+
+		# Power event hooks: install the logging-only examples on first
+		# install, never overwrite local edits on upgrade.
+		mkdir -p /etc/ups-monitor/hooks
+		chmod 700 /etc/ups-monitor /etc/ups-monitor/hooks 2>/dev/null || true
+		for hook in on-battery on-line on-lowbattery; do
+			HOOK_TARGET="/etc/ups-monitor/hooks/$$hook.sh"
+			if [ ! -f "$$HOOK_TARGET" ]; then
+				cp "/usr/share/ups-monitor/hooks/$$hook.sh" "$$HOOK_TARGET" 2>/dev/null || true
+			fi
+			chmod 700 "$$HOOK_TARGET" 2>/dev/null || true
+		done
+		/etc/init.d/ups-eventd enable >/dev/null 2>&1 || true
+		/etc/init.d/ups-eventd restart >/dev/null 2>&1 || true
 
 		# NUT is not started automatically after installing packages.
 		/etc/init.d/nut-server enable >/dev/null 2>&1 || true
@@ -184,6 +220,11 @@ case "$$IPKG_INSTROOT" in
 		if [ -x /etc/init.d/ups-discharge ]; then
 			/etc/init.d/ups-discharge stop >/dev/null 2>&1 || true
 			/etc/init.d/ups-discharge disable >/dev/null 2>&1 || true
+		fi
+
+		if [ -x /etc/init.d/ups-eventd ]; then
+			/etc/init.d/ups-eventd stop >/dev/null 2>&1 || true
+			/etc/init.d/ups-eventd disable >/dev/null 2>&1 || true
 		fi
 		;;
 esac

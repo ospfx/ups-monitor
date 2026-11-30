@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: MIT
-# Default configuration for the periodic battery self-test of
-# luci-app-ups-monitor.
+# Default configuration for luci-app-ups-monitor.
+#
+# Two independent features are configured here:
+#   config discharge   periodic battery self-test (see below)
+#   config events      power event hooks (on-battery / on-line / on-lowbattery)
 #
 # The package post-install script only creates this file when it is missing,
 # so user settings survive upgrades.
@@ -37,4 +40,35 @@ config discharge 'discharge'
 	option last_run '0'
 	option last_result ''
 	option dry_run '0'
+	option ups_name 'ups'
+
+# Power event hooks. The daemon polls upsc every poll_interval seconds and
+# runs /etc/ups-monitor/hooks/<event>.sh when the mains state changes. Hooks
+# are shipped as logging-only examples; they never power anything off until
+# the operator edits them.
+#
+#   enabled           0/1     master switch for the event daemon
+#   poll_interval     1-300   seconds between two upsc polls (default 2)
+#   on_battery_delay  0-86400 seconds to wait after OL -> OB before running
+#                             the on-battery hook (default 120)
+#   on_line_delay     0-86400 seconds to wait after OB -> OL before running
+#                             the on-line hook (default 0)
+#   hook_timeout      1-3600  maximum runtime of one hook in seconds (120)
+#   low_battery_enabled 0/1   run on-lowbattery when the battery is low
+#   low_battery_charge 1-100  battery.charge threshold for "low" (default 20)
+#   low_battery_delay 0-86400 seconds to wait after "low" is seen (default 0)
+#   fire_on_start     0/1     run on-battery for an outage that is already in
+#                             progress when the daemon starts (default 0)
+#   ups_name          -       NUT UPS name to poll
+
+config events 'events'
+	option enabled '0'
+	option poll_interval '2'
+	option on_battery_delay '120'
+	option on_line_delay '0'
+	option hook_timeout '120'
+	option low_battery_enabled '1'
+	option low_battery_charge '20'
+	option low_battery_delay '0'
+	option fire_on_start '0'
 	option ups_name 'ups'
